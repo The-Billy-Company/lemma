@@ -85,6 +85,7 @@ function persistDrafts(): void {
 }
 function setActiveBlock(id: string): void {
   activeBlock = id;
+  for (const block of document.querySelectorAll<HTMLElement>('#blocks > .block')) block.dataset.active = String(block.dataset.id === id);
   for (const item of document.querySelectorAll<HTMLButtonElement>('.outline-block')) {
     const active = item.dataset.id === id;
     item.classList.toggle('active', active);
@@ -170,6 +171,13 @@ async function requestAction(action: Action): Promise<void> {
 }
 function switchTab(tab: 'notebook' | 'jupyter' | 'lean'): void {
   activeTab = tab; document.body.dataset.view = tab;
+  const actions = {
+    notebook: { label: 'Add a thought', caption: 'One thought leads to another.' },
+    jupyter: { label: 'Add Python cell', caption: 'A calculation. A new direction.' },
+    lean: { label: 'Add a statement', caption: 'Give a claim a precise shape.' },
+  };
+  optionalText('add-block-label', actions[tab].label);
+  optionalText('action-caption', actions[tab].caption);
   for (const item of document.querySelectorAll<HTMLButtonElement>('[data-tab]')) {
     const active = item.dataset.tab === tab;
     item.classList.toggle('active', active);
@@ -415,6 +423,10 @@ function renderBlocks(workspace: Workspace): void {
     const number = container.querySelector<HTMLElement>('.block-number'); if (number) number.textContent = String(index + 1).padStart(2, '0');
     container.setAttribute('aria-label', `${kinds[block.kind].name}: ${block.title || 'Untitled'}`);
     const view = draftValues(block, drafts.get(block.id));
+    const run = current?.jupyter.results.find(result => result.id === block.id);
+    container.dataset.active = String(activeBlock === block.id);
+    container.dataset.dirty = String(drafts.has(block.id));
+    container.dataset.execution = current?.jupyter.runningId === block.id ? 'running' : run?.status ?? 'idle';
     notebookEditors.get(block.id)?.setValue(view.content);
     for (const [selector, key] of [['.block-title', 'title'], ['.block-content', 'content'], ['.lean-editor', 'lean'], ['.python-editor', 'python']] as const) {
       const field = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector);
@@ -427,7 +439,7 @@ function renderBlocks(workspace: Workspace): void {
     const runButton = container.querySelector<HTMLButtonElement>('.run-cell');
     if (runButton) { runButton.disabled = pythonPending || current?.jupyter.status === 'busy' || !view.python.trim(); runButton.textContent = current?.jupyter.runningId === block.id ? 'Running…' : 'Run cell ↵'; }
     const output = container.querySelector<HTMLElement>('.python-result');
-    if (output) renderPythonResult(output, block, current?.jupyter.results.find(result => result.id === block.id));
+    if (output) renderPythonResult(output, block, run);
     renderBlockConflict(block, container);
   }
   const pendingFormal = pendingFormalBlocks(workspace);
@@ -647,8 +659,10 @@ function renderJupyter(): void {
   text('jupyter-status', `${stateLabels[jupyter.status]}${jupyter.diagnostics ? ` · ${jupyter.diagnostics}` : ''}`);
   element('jupyter-view', HTMLElement).setAttribute('aria-busy', String(busy));
   element('jupyter-status', HTMLElement).dataset.state = jupyter.status;
+  element('jupyter-status', HTMLElement).closest<HTMLElement>('.jupyter-runtime')?.setAttribute('data-state', jupyter.status);
   button('run-python').disabled = busy || !cells.some(block => draftValues(block, drafts.get(block.id)).python.trim());
   button('run-python').textContent = busy ? 'Running…' : 'Run all Python';
+  button('run-python').setAttribute('aria-busy', String(busy));
   button('interrupt-python').disabled = jupyter.status !== 'busy';
   button('restart-python').disabled = pythonPending && jupyter.status !== 'busy';
   const parent = element('jupyter-cells', HTMLDivElement);
@@ -716,7 +730,7 @@ function render(): void {
   renderJupyter();
   const count = conversions.filter(item => item.status !== 'unformalized').length;
   optionalText('thought-count', String(workspace.blocks.length)); optionalText('formal-count', String(count));
-  optionalText('notebook-caption', workspace.blocks.length ? `${workspace.blocks.length} ${workspace.blocks.length === 1 ? 'thought' : 'thoughts'} in progress · every idea has room to grow.` : 'An open page. A little room for possibility.');
+  optionalText('notebook-caption', workspace.blocks.length ? `${workspace.blocks.length} ${workspace.blocks.length === 1 ? 'thought' : 'thoughts'} in this notebook` : 'A blank page. An open possibility.');
   document.body.dataset.empty = String(workspace.blocks.length === 0);
   const pendingFormal = hasFormalEdits(drafts) || pendingFormalBlocks(workspace).size > 0;
   const needsReview = conversions.some(item => item.correspondence === 'stale' || item.correspondence === 'unreviewed');
@@ -758,7 +772,8 @@ for (const item of document.querySelectorAll<HTMLButtonElement>('[role=tab]')) i
   const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
   const target = tabs[next]; if (target) { target.click(); target.focus(); }
 });
-for (const id of ['add-block', 'first-thought', 'append-block']) button(id).addEventListener('click', () => openAdd());
+button('add-block').addEventListener('click', () => openAdd(activeTab === 'jupyter' ? 'python' : activeTab === 'lean' ? 'theorem' : undefined));
+for (const id of ['first-thought', 'append-block']) button(id).addEventListener('click', () => openAdd());
 for (const starter of document.querySelectorAll<HTMLButtonElement>('[data-create-kind]')) starter.addEventListener('click', () => {
   const kind = starter.dataset.createKind;
   if (kind === 'text' || kind === 'definition' || kind === 'theorem' || kind === 'example' || kind === 'python') openAdd(kind);
