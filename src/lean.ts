@@ -486,11 +486,13 @@ export async function checkLean(source: string, cwd: string, signal?: AbortSigna
   try {
     const file = join(directory, 'WorkspaceCheck.lean');
     await writeFile(file, source, 'utf8');
-    const checked = await runBounded(executable, ['-j', '1', '-M', '2048', '-T', '100000', '-DwarningAsError=true', '-DautoImplicit=false', file], directory, getCheckTimeout(source), signal, environment.variables);
+    const timeoutMs = getCheckTimeout(source);
+    const memoryMiB = timeoutMs === 300_000 ? 8192 : 2048;
+    const checked = await runBounded(executable, ['-j', '1', '-M', String(memoryMiB), '-T', '100000', '-DwarningAsError=true', '-DautoImplicit=false', file], directory, timeoutMs, signal, environment.variables);
     if (checked.code !== 0 || checked.reason !== null) {
       return result('failed', [checked.output.trim(), checked.reason].filter(Boolean).join('\n'), version);
     }
-    return result('verified', checked.output.trim() || 'Lean checked the exported declarations without proof holes or added axiom declarations. Unformalized blocks are outside this result.', version);
+    return result('verified', checked.output.trim() || 'Lean accepted the exported declarations. Unformalized blocks are outside this result.', version);
   } catch (error: unknown) {
     return result('failed', error instanceof Error ? error.message : 'Lean verification failed.', version);
   } finally {

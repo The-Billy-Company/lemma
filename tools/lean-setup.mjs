@@ -80,7 +80,8 @@ async function step(title, args, timeoutMs) {
 try {
   await step('Resolve pinned Lake dependencies', ['--keep-toolchain', 'update'], 10 * 60000);
   await step('Restore official Mathlib compiled cache', ['exe', 'cache', 'get'], 15 * 60000);
-  await step('Build CSLib elaboration artifacts with two workers', ['--try-cache', 'build', 'Cslib:elabArts'], 20 * 60000);
+  await step('Build CSLib elaboration artifacts with two workers', ['--try-cache', 'build', 'Cslib:elabArts'], 30 * 60000);
+  await step('Build the empty reusable project library entry', ['build', 'Lemma:elabArts'], 2 * 60000);
   const source = await readFile(join(project, 'Checks', 'Environment.lean'), 'utf8');
   const result = await checkLean(source, join(project, '.lake', 'checks'), controller.signal);
   if (result.status !== 'verified') throw new Error(result.diagnostics);

@@ -72,7 +72,7 @@ async function request(path: string, action?: Action | 'check'): Promise<string>
     response = await fetch(`${baseUrl()}${path}`, {
       method: action === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', 'X-Lemma-Actor': 'cli' },
       body: action === undefined ? undefined : JSON.stringify(action === 'check' ? {} : { ...action, actor: 'cli' }),
-      signal: AbortSignal.timeout(action === 'check' ? 45_000 : path === '/api/lean/environment' ? 15_000 : 5_000),
+      signal: AbortSignal.timeout(action === 'check' ? 330_000 : path === '/api/lean/environment' ? 15_000 : 5_000),
     });
   } catch (error) { throw new Error(`Cannot reach Lemma at ${baseUrl()}. Start it with lemma desktop or lemma serve. ${error instanceof Error ? error.message : ''}`); }
   const body = await response.text();

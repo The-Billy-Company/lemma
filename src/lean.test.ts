@@ -96,9 +96,27 @@ test('false generated propositions fail the real Lean checker', async () => {
 });
 
 test('explicit authored declarations can be checked and comments and strings are not proof holes', async () => {
-  const source = '/- nested /- sorry -/ comment -/\n-- axiom is only a word here\ndef label : String := "admit sorry axiom"\ntheorem reflexive (n : Nat) : n = n := by rfl';
+  for (const source of [
+    '/- nested /- sorry -/ comment -/\n-- axiom is only a word here\ndef label : String := "admit sorry axiom"\ntheorem reflexive (n : Nat) : n = n := by rfl',
+    'module\npublic import Init\npublic theorem identity (n : Nat) : n = n := by rfl',
+  ]) {
+    const result = await checked(project('', source));
+    assert.equal(result.status, 'verified', result.diagnostics);
+  }
+});
+
+test('authored Mathlib, CSLib, and local-library imports use the pinned Lake environment', async () => {
+  const source = [
+    'import Mathlib.Basic.Real.Basic',
+    'import Mathlib.Tactic.Ring',
+    'import Cslib.Foundations.Data.OmegaSequence.Init',
+    'import Lemma',
+    'example (x y : ℝ) : (x + y)^2 = x^2 + 2*x*y + y^2 := by ring',
+    'example (a : Nat) (s : Cslib.ωSequence Nat) : Cslib.ωSequence.head (Cslib.ωSequence.cons a s) = a := Cslib.ωSequence.head_cons a s',
+  ].join('\n');
   const result = await checked(project('', source));
   assert.equal(result.status, 'verified', result.diagnostics);
+  assert.equal(result.version, '4.36.0');
 });
 
 test('proof holes and added axiom declarations never receive verified status', async () => {

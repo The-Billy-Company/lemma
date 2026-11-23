@@ -1,17 +1,21 @@
 import { parseWorkspace, type Workspace, type Block, type Action } from '../src/model.ts';
+import { acknowledgeDraft, draftValues, editDraft, hasFormalEdits, reconcileDrafts, type Draft, type DraftField, type RecoveredDraft } from './drafts.ts';
 
 interface Proof { status: 'idle' | 'checking' | 'verified' | 'failed' | 'unavailable'; revision: number; diagnostics: string; durationMs: number; version: string | null }
 interface Conversion { id: string; status: 'generated' | 'attached' | 'unformalized'; reason: string }
 interface Snapshot { workspace: Workspace; proof: Proof; leanSource: string; conversions: Conversion[] }
-type Draft = Pick<Block, 'title' | 'content' | 'lean'>;
 let current: Snapshot | undefined;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 const drafts = new Map<string, Draft>();
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 const saving = new Map<string, Promise<boolean>>();
+const recoveries = new Map<string, RecoveredDraft>();
+const discarding = new Set<string>();
+const saveFailures = new Set<string>();
 const expanded = new Set<string>();
 let titleDirty = false;
 let titleSaving: Promise<boolean> | undefined;
+let titleFailed = false;
 let activeBlock: string | undefined;
 let activeTab: 'notebook' | 'lean' = 'notebook';
 let checkPending = false;
@@ -41,7 +45,13 @@ function saveState(state: 'saved' | 'saving' | 'dirty' | 'error', message?: stri
   element('saved-state', HTMLElement).dataset.state = state;
   const indicator = document.getElementById('save-indicator'); if (indicator) indicator.dataset.state = state;
 }
-function updateSaveState(): void { saveState(saving.size || titleSaving ? 'saving' : drafts.size || titleDirty ? 'dirty' : 'saved'); }
+function updateSaveState(): void {
+  if (saveFailures.size || titleFailed) saveState('error');
+  else if (saving.size || titleSaving) saveState('saving');
+  else if (drafts.size || titleDirty) saveState('dirty');
+  else if (recoveries.size) saveState('dirty', 'Removed drafts available to restore');
+  else saveState('saved');
+}
 function setActiveBlock(id: string): void {
   activeBlock = id;
   for (const item of document.querySelectorAll<HTMLButtonElement>('.outline-block')) {
@@ -91,7 +101,16 @@ function receive(value: unknown): void {
   if (proof.revision !== workspace.revision) throw new Error('Proof revision mismatch.');
   if (current && workspace.revision < current.workspace.revision) return;
   const previous = current;
-  current = { workspace, proof, leanSource: value.leanSource, conversions }; render();
+  current = { workspace, proof, leanSource: value.leanSource, conversions };
+  const reconciled = reconcileDrafts(drafts, workspace.blocks, discarding);
+  drafts.clear();
+  for (const [id, draft] of reconciled.active) drafts.set(id, draft);
+  for (const [id, draft] of reconciled.recovered) {
+    recoveries.set(id, draft);
+    const timer = timers.get(id); if (timer) clearTimeout(timer); timers.delete(id);
+    saveFailures.delete(id);
+  }
+  render(); updateSaveState();
   if (previous && workspace.revision > previous.workspace.revision) {
     for (const block of workspace.blocks) {
       const old = previous.workspace.blocks.find(candidate => candidate.id === block.id);
@@ -128,31 +147,33 @@ function blockElement(id: string): HTMLElement | undefined {
   for (const item of document.querySelectorAll<HTMLElement>('.block')) if (item.dataset.id === id) return item;
   return undefined;
 }
-function readDraft(id: string): Draft | undefined {
-  const container = blockElement(id);
-  const title = container?.querySelector<HTMLInputElement>('.block-title');
-  const content = container?.querySelector<HTMLTextAreaElement>('.block-content');
-  const lean = container?.querySelector<HTMLTextAreaElement>('.lean-editor');
-  return title && content && lean ? { title: title.value, content: content.value, lean: lean.value } : undefined;
-}
 async function saveBlock(id: string): Promise<boolean> {
   const timer = timers.get(id); if (timer) clearTimeout(timer); timers.delete(id);
   const pending = saving.get(id);
-  if (pending) { const success = await pending; return success && drafts.has(id) ? saveBlock(id) : success; }
+  if (pending) { const success = await pending; return !drafts.has(id) ? true : success ? saveBlock(id) : false; }
   const draft = drafts.get(id); if (!draft) return true;
+  const submitted = { ...draft.patch };
   const operation = (async (): Promise<boolean> => {
     saveState('saving');
     try {
-      await requestAction({ type: 'update', id, patch: draft });
+      await requestAction({ type: 'update', id, patch: submitted });
       const latest = drafts.get(id);
-      if (latest && latest.title === draft.title && latest.content === draft.content && latest.lean === draft.lean) drafts.delete(id);
+      const saved = current?.workspace.blocks.find(block => block.id === id);
+      if (latest && saved) {
+        const remaining = acknowledgeDraft(latest, submitted, saved);
+        if (remaining) drafts.set(id, remaining); else drafts.delete(id);
+      }
+      saveFailures.delete(id);
       return true;
-    } catch { saveState('error'); return false; }
+    } catch {
+      if (!drafts.has(id)) return true;
+      saveFailures.add(id); return false;
+    }
     finally { saving.delete(id); }
   })();
   saving.set(id, operation);
   const success = await operation;
-  if (success) updateSaveState();
+  render(); updateSaveState();
   return success;
 }
 async function saveTitle(): Promise<boolean> {
@@ -164,11 +185,12 @@ async function saveTitle(): Promise<boolean> {
     try {
       await requestAction({ type: 'title', text: original.trim() || 'Untitled' });
       if (field.value === original) { titleDirty = false; field.value = current?.workspace.title ?? original; }
+      titleFailed = false;
       return true;
-    } catch { saveState('error'); return false; }
+    } catch { titleFailed = true; return false; }
   })();
   const success = await titleSaving; titleSaving = undefined;
-  if (success) updateSaveState();
+  render(); updateSaveState();
   return success;
 }
 async function flushEdits(): Promise<void> {
@@ -182,8 +204,10 @@ function wireBlock(block: Block, container: HTMLElement): void {
   observer.observe(container);
   for (const field of container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input,textarea')) {
     field.addEventListener('input', () => {
-      const draft = readDraft(block.id); if (!draft) return;
-      drafts.set(block.id, draft); saveState('dirty');
+      const saved = current?.workspace.blocks.find(candidate => candidate.id === block.id); if (!saved) return;
+      const key: DraftField = field.classList.contains('block-title') ? 'title' : field.classList.contains('block-content') ? 'content' : 'lean';
+      drafts.set(block.id, editDraft(saved, drafts.get(block.id), key, field.value));
+      saveFailures.delete(block.id); render(); updateSaveState();
       if (field instanceof HTMLTextAreaElement) autosize(field);
       const timer = timers.get(block.id); if (timer) clearTimeout(timer);
       timers.set(block.id, setTimeout(() => { void saveBlock(block.id); }, 850));
@@ -197,9 +221,11 @@ function wireBlock(block: Block, container: HTMLElement): void {
     void (async () => {
       try {
         await saving.get(block.id);
+        discarding.add(block.id);
         await requestAction({ type: 'remove', id: block.id });
-        drafts.delete(block.id); expanded.delete(block.id); updateSaveState();
+        drafts.delete(block.id); saveFailures.delete(block.id); expanded.delete(block.id); render(); updateSaveState();
       } catch { remove.disabled = false; }
+      finally { discarding.delete(block.id); }
     })();
   });
   container.querySelector<HTMLButtonElement>('.block-lean')?.addEventListener('click', () => {
@@ -220,7 +246,7 @@ function renderBlocks(workspace: Workspace): void {
   for (const [index, block] of workspace.blocks.entries()) {
     let container = blockElement(block.id);
     if (!container || container.dataset.kind !== block.kind) {
-      const kind = kinds[block.kind], draft = drafts.get(block.id) ?? block;
+      const kind = kinds[block.kind], draft = draftValues(block, drafts.get(block.id));
       const article = document.createElement('article');
       article.className = 'block'; article.dataset.id = block.id; article.dataset.kind = block.kind;
       article.setAttribute('aria-label', `${kind.name}: ${block.title || 'Untitled'}`);
@@ -232,11 +258,10 @@ function renderBlocks(workspace: Workspace): void {
     if (sibling !== container) parent.insertBefore(container, sibling ?? null);
     const number = container.querySelector<HTMLElement>('.block-number'); if (number) number.textContent = String(index + 1).padStart(2, '0');
     container.setAttribute('aria-label', `${kinds[block.kind].name}: ${block.title || 'Untitled'}`);
-    if (!drafts.has(block.id)) {
-      for (const [selector, key] of [['.block-title', 'title'], ['.block-content', 'content'], ['.lean-editor', 'lean']] as const) {
-        const field = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector);
-        if (field && field.value !== block[key]) field.value = block[key];
-      }
+    const view = draftValues(block, drafts.get(block.id));
+    for (const [selector, key] of [['.block-title', 'title'], ['.block-content', 'content'], ['.lean-editor', 'lean']] as const) {
+      const field = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector);
+      if (field && field.value !== view[key]) field.value = view[key];
     }
   }
   for (const conversion of current?.conversions ?? []) {
@@ -248,6 +273,45 @@ function renderBlocks(workspace: Workspace): void {
       label.title = conversion.reason;
     }
     if (container) container.dataset.formal = String(conversion.status !== 'unformalized');
+  }
+  requestAnimationFrame(sizeEditors);
+}
+function renderRecoveries(): void {
+  let tray = document.getElementById('draft-recoveries');
+  if (!tray && !recoveries.size) return;
+  if (!tray) {
+    tray = document.createElement('section'); tray.id = 'draft-recoveries'; tray.className = 'lean-panel';
+    tray.setAttribute('aria-label', 'Unsaved drafts removed elsewhere');
+    const heading = document.createElement('div'); heading.className = 'block-top';
+    heading.textContent = 'Unsaved drafts · excluded from Lean checks'; tray.append(heading);
+    element('blocks', HTMLDivElement).after(tray);
+  }
+  tray.hidden = recoveries.size === 0;
+  for (const article of tray.querySelectorAll<HTMLElement>('[data-recovery-id]')) if (!recoveries.has(article.dataset.recoveryId ?? '')) article.remove();
+  for (const [id, draft] of recoveries) {
+    let article = [...tray.querySelectorAll<HTMLElement>('[data-recovery-id]')].find(item => item.dataset.recoveryId === id);
+    if (!article) {
+      article = document.createElement('article'); article.className = 'block'; article.dataset.recoveryId = id;
+      article.innerHTML = '<div class="block-top"><strong>Removed elsewhere · unsaved draft</strong></div><div class="block-body"><input class="block-title" readonly aria-label="Recovered draft title"><textarea class="block-content" readonly rows="2" aria-label="Recovered draft text"></textarea><textarea class="lean-editor" readonly rows="3" aria-label="Recovered draft Lean source"></textarea></div><div class="block-footer"><span>Stored only in this window. Restore or discard when ready.</span><button class="button secondary recovery-restore">Restore as new block</button><button class="button secondary recovery-discard">Discard draft</button></div>';
+      const restore = article.querySelector<HTMLButtonElement>('.recovery-restore');
+      const discard = article.querySelector<HTMLButtonElement>('.recovery-discard');
+      restore?.addEventListener('click', () => {
+        const recovery = recoveries.get(id); if (!recovery || !restore) return;
+        restore.disabled = true; if (discard) discard.disabled = true;
+        void requestAction({ type: 'add', kind: recovery.kind, title: recovery.title, content: recovery.content, lean: recovery.lean }).then(() => {
+          if (recoveries.get(id) === recovery) recoveries.delete(id);
+          render(); updateSaveState(); notify('Draft restored as a new block.');
+        }).catch(() => {}).finally(() => { restore.disabled = false; if (discard) discard.disabled = false; });
+      });
+      discard?.addEventListener('click', () => { recoveries.delete(id); render(); updateSaveState(); });
+      tray.append(article);
+    }
+    article.setAttribute('aria-label', `Removed unsaved ${kinds[draft.kind].name.toLowerCase()}: ${draft.title || 'Untitled'}`);
+    for (const [selector, key] of [['.block-title', 'title'], ['.block-content', 'content'], ['.lean-editor', 'lean']] as const) {
+      const field = article.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector);
+      if (field && field.value !== draft[key]) field.value = draft[key];
+      if (field && key === 'lean') field.hidden = !draft.lean;
+    }
   }
   requestAnimationFrame(sizeEditors);
 }
@@ -286,28 +350,33 @@ function render(): void {
   element('empty-state', HTMLDivElement).hidden = workspace.blocks.length > 0;
   button('append-block').hidden = workspace.blocks.length === 0;
   renderBlocks(workspace);
+  renderRecoveries();
   renderOutline(workspace);
   const count = conversions.filter(item => item.status !== 'unformalized').length;
   optionalText('thought-count', String(workspace.blocks.length)); optionalText('formal-count', String(count));
   optionalText('notebook-caption', workspace.blocks.length ? `${workspace.blocks.length} ${workspace.blocks.length === 1 ? 'thought' : 'thoughts'} in progress · every idea has room to grow.` : 'An open page. A little room for possibility.');
   document.body.dataset.empty = String(workspace.blocks.length === 0);
+  const pendingFormal = hasFormalEdits(drafts);
+  const displayStatus = pendingFormal ? 'idle' : proof.status;
   const statuses: Record<Proof['status'], string> = { idle: count ? 'Ready for a Lean check' : 'Ready when you are', checking: 'Lean is checking…', verified: `✓ ${count} ${count === 1 ? 'block' : 'blocks'} checked in Lean`, failed: 'Lean found an issue', unavailable: 'Lean checker unavailable' };
-  text('proof-summary', statuses[proof.status]); element('proof-summary', HTMLDivElement).className = `proof-summary ${proof.status}`;
-  element('proof-summary', HTMLDivElement).dataset.state = proof.status;
-  element('lean-status', HTMLElement).dataset.state = proof.status;
+  const summary = pendingFormal ? 'Unsaved formal edits · not checked' : `${statuses[proof.status]}${recoveries.size ? ' · recovered drafts excluded' : ''}`;
+  text('proof-summary', summary); element('proof-summary', HTMLDivElement).className = `proof-summary ${displayStatus}`;
+  element('proof-summary', HTMLDivElement).dataset.state = pendingFormal ? 'stale' : proof.status;
+  element('lean-status', HTMLElement).dataset.state = pendingFormal ? 'stale' : proof.status;
   element('lean-view', HTMLElement).setAttribute('aria-busy', String(checkPending || proof.status === 'checking'));
-  text('lean-status', count ? `${statuses[proof.status]} · revision ${proof.revision}${proof.version ? ` · ${proof.version}` : ''}` : 'There’s nothing formalized to check yet.');
+  text('lean-status', pendingFormal ? `Unsaved edits are excluded from this saved source · revision ${proof.revision}` : count ? `${summary} · revision ${proof.revision}${proof.version ? ` · ${proof.version}` : ''}` : `There’s nothing formalized to check yet.${recoveries.size ? ' Recovered drafts are excluded.' : ''}`);
   const source = element('lean-source', HTMLElement);
   if (source.dataset.revision !== String(workspace.revision)) { source.innerHTML = highlight(current.leanSource); source.dataset.revision = String(workspace.revision); }
   element('conversion-list', HTMLDivElement).innerHTML = conversions.map(item => { const block = workspace.blocks.find(candidate => candidate.id === item.id); return `<div class="conversion-item"><strong>${escape(block?.title || (block ? kinds[block.kind].name : item.id))}</strong><span>${escape(item.reason)}</span></div>`; }).join('');
-  text('lean-diagnostics', proof.diagnostics || (proof.status === 'verified' ? `Lean accepted the formalized declarations in ${Math.round(proof.durationMs)} ms.` : 'No compiler output yet.'));
+  const diagnostics = proof.diagnostics || (proof.status === 'verified' ? `Lean accepted the formalized declarations in ${Math.round(proof.durationMs)} ms.` : 'No compiler output yet.');
+  text('lean-diagnostics', pendingFormal ? `Unsaved formal edits have not been checked.\nLast saved revision ${proof.revision}:\n${diagnostics}` : diagnostics);
   element('diagnostics', HTMLDetailsElement).open = proof.status === 'failed' || proof.status === 'unavailable';
   const checking = checkPending || proof.status === 'checking';
   button('check-lean').disabled = count === 0 || checking;
-  button('check-lean').dataset.state = checking ? 'checking' : proof.status;
+  button('check-lean').dataset.state = checking ? 'checking' : pendingFormal ? 'stale' : proof.status;
   button('check-lean').setAttribute('aria-busy', String(checking));
   const checkLabel = document.getElementById('lean-check-label');
-  const label = checking ? 'Checking…' : proof.status === 'verified' ? 'Check again' : 'Check in Lean';
+  const label = checking ? 'Checking…' : pendingFormal ? 'Save and check' : proof.status === 'verified' ? 'Check again' : 'Check in Lean';
   if (checkLabel) checkLabel.textContent = label; else button('check-lean').textContent = label;
   element('proof-summary', HTMLDivElement).setAttribute('aria-live', 'polite');
 }
@@ -353,7 +422,7 @@ element('project-title', HTMLTextAreaElement).addEventListener('input', event =>
     const selection = field.selectionStart;
     field.value = field.value.replace(/[\r\n]/g, ' '); field.setSelectionRange(selection, selection);
   }
-  titleDirty = true; saveState('dirty'); autosize(field);
+  titleDirty = true; titleFailed = false; updateSaveState(); autosize(field);
 });
 element('project-title', HTMLTextAreaElement).addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.isComposing) return;
@@ -366,8 +435,11 @@ function checkLean(): void {
   void (async () => {
     try {
       await flushEdits();
-      const response = await fetch('/api/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(45_000) });
-      if (!response.ok) throw new Error('The check could not finish.');
+      const response = await fetch('/api/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(330_000) });
+      if (!response.ok) {
+        const failure: unknown = await response.json();
+        throw new Error(typeof failure === 'object' && failure !== null && 'error' in failure && typeof failure.error === 'string' ? failure.error : 'The check could not finish.');
+      }
       receive(await response.json());
     } catch (error) { notify(error instanceof Error ? error.message : 'Lean check failed.', true); }
     finally { checkPending = false; render(); }
@@ -393,4 +465,4 @@ events.onmessage = event => {
 };
 events.onerror = () => { text('connection-text', 'Reconnecting…'); element('connection-dot', HTMLElement).classList.add('offline'); };
 window.addEventListener('pagehide', () => { events.close(); observer.disconnect(); for (const timer of timers.values()) clearTimeout(timer); });
-window.addEventListener('beforeunload', event => { if (drafts.size || titleDirty) event.preventDefault(); });
+window.addEventListener('beforeunload', event => { if (drafts.size || recoveries.size || titleDirty) event.preventDefault(); });

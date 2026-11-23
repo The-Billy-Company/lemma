@@ -191,7 +191,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   }
   if (request.method === 'GET') {
     const extension = import.meta.url.endsWith('.ts') ? 'ts' : 'js';
-    const assets: Record<string, [string, string]> = { '/': ['web/index.html', 'text/html'], '/style.css': ['web/style.css', 'text/css'], '/app.js': [`web/app.${extension}`, 'text/javascript'], '/src/model.ts': [`src/model.${extension}`, 'text/javascript'], '/src/model.js': [`src/model.${extension}`, 'text/javascript'] };
+    const assets: Record<string, [string, string]> = { '/': ['web/index.html', 'text/html'], '/style.css': ['web/style.css', 'text/css'], '/app.js': [`web/app.${extension}`, 'text/javascript'], '/drafts.ts': [`web/drafts.${extension}`, 'text/javascript'], '/drafts.js': [`web/drafts.${extension}`, 'text/javascript'], '/src/model.ts': [`src/model.${extension}`, 'text/javascript'], '/src/model.js': [`src/model.${extension}`, 'text/javascript'] };
     const asset = assets[path];
     if (asset) {
       const source = await readFile(join(runtimeRoot, asset[0]), 'utf8');
