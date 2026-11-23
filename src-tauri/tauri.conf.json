@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Lemma",
+  "mainBinaryName": "Lemma",
+  "version": "0.1.0",
+  "identifier": "company.billy.lemma",
+  "build": {
+    "devUrl": "http://127.0.0.1:4317",
+    "frontendDist": "../web"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [],
+    "security": { "capabilities": [] }
+  },
+  "bundle": {
+    "active": false,
+    "targets": ["app"],
+    "icon": ["icons/icon.png"],
+    "macOS": { "minimumSystemVersion": "13.0" }
+  }
+}

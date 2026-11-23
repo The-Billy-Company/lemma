@@ -1,0 +1,22 @@
+name = "lemma-math"
+version = "0.1.0"
+defaultTargets = []
+
+[[lean_lib]]
+name = "Lemma"
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "v4.36.0"
+
+[[require]]
+name = "cslib"
+scope = "leanprover"
+git = "https://github.com/leanprover/cslib"
+rev = "22b39634cb3dc80d829683ad1f65c5680b722309"

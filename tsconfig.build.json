@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "noEmitOnError": true,
+    "outDir": "dist",
+    "rootDir": ".",
+    "rewriteRelativeImportExtensions": true
+  },
+  "include": ["src/**/*.ts", "web/**/*.ts", "tools/desktop.mjs", "tools/lean-setup.mjs"],
+  "exclude": ["src/**/*.test.ts"]
+}

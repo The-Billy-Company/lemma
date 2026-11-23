@@ -1,0 +1,38 @@
+{
+  "name": "lemma",
+  "version": "0.1.0",
+  "description": "A shared mathematical workspace for your desktop and command line",
+  "private": true,
+  "type": "module",
+  "bin": { "lemma": "bin/lemma.mjs" },
+  "files": [
+    "bin/lemma.mjs",
+    "dist/",
+    "web/index.html",
+    "web/style.css",
+    "src-tauri/Cargo.toml",
+    "src-tauri/Cargo.lock",
+    "src-tauri/build.rs",
+    "src-tauri/tauri.conf.json",
+    "src-tauri/src/",
+    "src-tauri/icons/icon.png",
+    "lean/lean-toolchain",
+    "lean/lakefile.toml",
+    "lean/lake-manifest.json",
+    "lean/Lemma.lean",
+    "lean/Checks/",
+    "lean/README.md"
+  ],
+  "scripts": {
+    "build": "node tools/build.mjs",
+    "prepare": "npm run build",
+    "prepack": "npm run build",
+    "pretest": "npm run build",
+    "start": "node --disable-warning=ExperimentalWarning src/server.ts",
+    "desktop": "node tools/desktop.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test --test-concurrency=2 src/*.test.ts"
+  },
+  "devDependencies": { "typescript": "6.0.2", "@types/node": "26.6.6" },
+  "engines": { "node": ">=24" }
+}

@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createServer } from 'node:net';
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { parseWorkspace } from './model.ts';
+
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
+
+interface Result { code: number | null; stdout: string; stderr: string }
+
+function run(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<Result> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = ''; let stderr = '';
+    child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+    child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`${command} timed out: ${stderr}`)); }, 20_000);
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+  });
+}
+
+async function unusedPort(): Promise<number> {
+  const listener = createServer();
+  await new Promise<void>(resolve => listener.listen(0, '127.0.0.1', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+  return address.port;
+}
+
+async function stop(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const done = new Promise<void>(resolve => child.once('close', () => resolve()));
+  child.kill('SIGTERM');
+  const timer = setTimeout(() => { child.kill('SIGKILL'); }, 3000);
+  try { await done; } finally { clearTimeout(timer); }
+}
+
+async function ready(server: ChildProcess, url: string, output: () => string): Promise<void> {
+  const deadline = performance.now() + 5000;
+  while (true) {
+    try { if ((await fetch(`${url}/api/state`, { signal: AbortSignal.timeout(500) })).ok) return; } catch { /* Await this server's listener. */ }
+    assert.equal(server.exitCode, null, output());
+    assert.ok(performance.now() < deadline, `Installed service did not start: ${output()}`);
+    await delay(20);
+  }
+}
+
+test('packed CLI installs globally and works outside the checkout without development dependencies', { timeout: 60_000, skip: process.platform === 'win32' }, async context => {
+  const directory = await mkdtemp(join(tmpdir(), 'lemma-install-test-'));
+  const prefix = join(directory, 'prefix');
+  const caller = join(directory, 'another directory');
+  const home = join(directory, 'home');
+  const xdgData = join(directory, 'user data');
+  const userData = process.platform === 'darwin' ? join(home, 'Library', 'Application Support', 'Lemma') : join(xdgData, 'lemma');
+  await mkdir(caller);
+  await mkdir(home);
+  let service: ChildProcess | undefined;
+  context.after(async () => {
+    if (service) await stop(service);
+    await rm(directory, { recursive: true, force: true });
+  });
+  const environment = { ...process.env, HOME: home, XDG_DATA_HOME: xdgData, PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}` };
+  const npm = (args: string[], cwd = root): Promise<Result> => process.env.npm_execpath === undefined
+    ? run('npm', args, cwd, environment)
+    : run(process.execPath, [process.env.npm_execpath, ...args], cwd, environment);
+  const packed = await npm(['pack', '--json', '--ignore-scripts', '--pack-destination', directory]);
+  assert.equal(packed.code, 0, packed.stderr);
+  const packages: unknown = JSON.parse(packed.stdout);
+  assert.ok(Array.isArray(packages) && packages.length === 1);
+  const metadata: unknown = packages[0];
+  assert.ok(typeof metadata === 'object' && metadata !== null && 'filename' in metadata && typeof metadata.filename === 'string');
+  assert.ok('files' in metadata && Array.isArray(metadata.files));
+  for (const file of metadata.files as unknown[]) {
+    assert.ok(typeof file === 'object' && file !== null && 'path' in file && typeof file.path === 'string');
+    assert.doesNotMatch(file.path, /(?:^|\/)(?:node_modules|data|target|\.lake|\.cache|\.native)(?:\/|$)|\.test\.[cm]?[jt]s$|(?:^|\/)runtime\.json$|\.ts$/);
+  }
+  const installed = await npm(['install', '--global', '--prefix', prefix, '--ignore-scripts', '--no-audit', '--no-fund', join(directory, metadata.filename)], caller);
+  assert.equal(installed.code, 0, installed.stderr);
+  const packageRoot = join(prefix, 'lib', 'node_modules', 'lemma');
+  assert.equal((await lstat(packageRoot)).isSymbolicLink(), false, 'Exercise a real install under node_modules, where native TypeScript stripping is unsupported.');
+  const manifest: unknown = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'));
+  assert.ok(typeof manifest === 'object' && manifest !== null && 'version' in manifest && typeof manifest.version === 'string');
+
+  const port = await unusedPort();
+  const url = `http://127.0.0.1:${port}`;
+  const env = {
+    ...environment,
+    PATH: `${join(prefix, 'bin')}${delimiter}${environment.PATH}`,
+    LEMMA_DATA_DIR: join(directory, 'data'), LEMMA_PORT: String(port), LEMMA_URL: url,
+  };
+  const cli = (args: string[]): Promise<Result> => run('lemma', args, caller, env);
+  for (const option of ['--version', '-v', 'version']) {
+    const result = await cli([option]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout.trim(), manifest.version);
+  }
+  const help = await cli(['--help']);
+  assert.equal(help.code, 0, help.stderr);
+  assert.match(help.stdout, /Usage: lemma /);
+  assert.doesNotMatch(help.stdout, /\.\/lemma/);
+  const setupHelp = await cli(['setup-lean', '--help']);
+  assert.equal(setupHelp.code, 0, setupHelp.stderr);
+  assert.match(setupHelp.stdout, /Usage: lemma setup-lean/);
+  const prepared = await cli(['desktop', '--prepare']);
+  assert.equal(prepared.code, 0, prepared.stderr);
+  const nativeRoot = join(userData, 'desktop', 'src-tauri');
+  const runtimePath = join(nativeRoot, 'runtime.json');
+  assert.equal(prepared.stdout.trim(), `Prepared ${runtimePath}`);
+  assert.deepEqual(JSON.parse(await readFile(runtimePath, 'utf8')), { workspaceRoot: packageRoot, nodePath: process.execPath });
+  const nativeConfig = JSON.parse(await readFile(join(nativeRoot, 'tauri.conf.json'), 'utf8'));
+  assert.equal(nativeConfig.build.frontendDist, join(packageRoot, 'web'));
+  assert.ok((await lstat(join(nativeRoot, 'src', 'main.rs'))).isFile());
+  await assert.rejects(readFile(join(packageRoot, 'src-tauri', 'runtime.json')), { code: 'ENOENT' });
+
+  const server = spawn('lemma', ['serve'], { cwd: caller, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  service = server;
+  let output = '';
+  server.stdout?.on('data', (chunk: Buffer) => { output += chunk.toString(); });
+  server.stderr?.on('data', (chunk: Buffer) => { output += chunk.toString(); });
+  await ready(server, url, () => output);
+  for (const asset of ['/', '/style.css', '/app.js', '/src/model.js']) {
+    const response = await fetch(`${url}${asset}`);
+    const body = await response.text();
+    assert.equal(response.status, 200, `Missing installed asset ${asset}: ${body}`);
+    assert.ok(body.length > 0);
+  }
+  const status = await cli(['status', '--json']);
+  assert.equal(status.code, 0, status.stderr);
+  assert.equal(parseWorkspace(JSON.parse(status.stdout).workspace).blocks.length, 0);
+  const title = await cli(['title', 'Installed workspace']);
+  assert.equal(title.code, 0, title.stderr);
+  const source = 'theorem installed_identity (n : Nat) : n = n := rfl\n';
+  await writeFile(join(caller, 'notes.txt'), 'Read from the caller directory.');
+  await writeFile(join(caller, 'claim.lean'), source);
+  const added = await cli(['add', 'theorem', 'A claim', '--content-file', 'notes.txt', '--lean-file', 'claim.lean']);
+  assert.equal(added.code, 0, added.stderr);
+  const updated = await cli(['status', '--json']);
+  assert.equal(updated.code, 0, updated.stderr);
+  const workspace = parseWorkspace(JSON.parse(updated.stdout).workspace);
+  assert.equal(workspace.title, 'Installed workspace');
+  assert.equal(workspace.blocks[0]?.content, 'Read from the caller directory.');
+  assert.equal(workspace.blocks[0]?.lean, source);
+  const exported = await cli(['lean', '--out', 'exported.lean']);
+  assert.equal(exported.code, 0, exported.stderr);
+  assert.match(await readFile(join(caller, 'exported.lean'), 'utf8'), /theorem installed_identity/);
+
+  await stop(server);
+  const defaultEnvironment: NodeJS.ProcessEnv = { ...env };
+  delete defaultEnvironment.LEMMA_DATA_DIR;
+  const defaultServer = spawn('lemma', ['serve'], { cwd: caller, env: defaultEnvironment, stdio: ['ignore', 'pipe', 'pipe'] });
+  service = defaultServer;
+  output = '';
+  defaultServer.stdout?.on('data', (chunk: Buffer) => { output += chunk.toString(); });
+  defaultServer.stderr?.on('data', (chunk: Buffer) => { output += chunk.toString(); });
+  await ready(defaultServer, url, () => output);
+  const renamed = await run('lemma', ['title', 'Persistent user workspace'], caller, defaultEnvironment);
+  assert.equal(renamed.code, 0, renamed.stderr);
+  const persisted = parseWorkspace(JSON.parse(await readFile(join(userData, 'workspace.json'), 'utf8')));
+  assert.equal(persisted.title, 'Persistent user workspace');
+  await assert.rejects(readFile(join(packageRoot, 'data', 'workspace.json')), { code: 'ENOENT' });
+});

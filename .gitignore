@@ -1,0 +1,11 @@
+data/
+*.log
+node_modules/
+dist/
+*.tgz
+src-tauri/runtime.json
+src-tauri/target/
+src-tauri/gen/
+.native/
+lean/.lake/
+lean/.cache/
