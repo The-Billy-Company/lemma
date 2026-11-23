@@ -1,21 +1,36 @@
 # Lemma desktop
 
-The macOS shell uses Tauri and the system WebKit renderer. The window, CLI, and browser development view all use the same local TypeScript service and workspace. The Rust shell does not maintain a second mathematical model.
+The macOS shell uses Tauri and the system WebKit renderer. The window, CLI, and browser development view share one local service and workspace. The Rust shell does not maintain a second mathematical model.
 
-After installing the CLI, run from any directory:
+Global CLI installation also builds and installs `~/Applications/Lemma.app`:
+
+```sh
+npm install
+npm install --global --foreground-scripts /absolute/path/to/lemma
+```
+
+For a linked checkout, use `npm link --foreground-scripts` after `npm install`. Both commands install the CLI and app together. Node 24 or newer, Rust, the locked Cargo dependencies, and macOS developer tools are required for the initial build. No global Tauri CLI is required. Set `LEMMA_APPLICATIONS_DIR` to choose another application directory.
+
+Open the installed app from Finder, Spotlight, or any terminal directory:
 
 ```sh
 lemma desktop
 ```
 
-The launcher records the installed package and Node executable, then runs Cargo with two build jobs. Linked checkouts keep `runtime.json` and build products under `src-tauri`. Copied installations stage native sources, runtime configuration, and Cargo build products under the user data directory's `desktop/src-tauri` (`~/Library/Application Support/Lemma/desktop/src-tauri` on macOS), with an absolute path to the installed web assets. The shell prefers `dist/src/server.js` and falls back to `src/server.ts` in a development checkout. Prepare the runtime file before invoking Cargo directly from the repository:
+Normal launches open the installed app without running Cargo. If it is missing, `lemma desktop` installs it first. The installer stages a complete bundle, applies an ad-hoc signature, and replaces the previous Lemma app after staging succeeds. It does not publish or notarize the app.
+
+`Contents/Resources/app` holds the compiled runtime, web assets, package version, and pinned Lean project files. `Contents/Resources/runtime.json` resolves its `workspaceRoot` relative to the bundle and records the existing Node executable plus absolute default data and library directories. Environment overrides take precedence. The app remains installed independently of the npm runtime or checkout; reinstall if its recorded Node executable moves. Service identity follows the selected data directory, allowing the app to reuse a matching `lemma serve` backend from another package location.
+
+## Native development
+
+Use `lemma desktop --dev` to build and run the shell through Cargo with two build jobs. Linked checkouts keep `runtime.json` and build products under `src-tauri`. Copied installations stage native sources, runtime configuration, and Cargo build products under the user data directory's `desktop/src-tauri` (`~/Library/Application Support/Lemma/desktop/src-tauri` on macOS), with an absolute path to the installed web assets. The shell prefers `dist/src/server.js` and falls back to `src/server.ts` in a development checkout. Prepare the runtime file before invoking Cargo directly from the repository:
 
 ```sh
 lemma desktop --prepare
 cargo build --locked --jobs 2 --manifest-path src-tauri/Cargo.toml
 ```
 
-Node 24 or newer is required. The installed CLI uses compiled JavaScript; the source fallback uses native TypeScript stripping. Building also requires Rust, the locked Cargo dependencies, and macOS developer tools. No global Tauri CLI is required.
+The installed CLI uses compiled JavaScript; the source fallback uses native TypeScript stripping. Rebuild JavaScript with `npm run build` after source changes. Repeat `npm link --foreground-scripts` to refresh the installed app's copied runtime.
 
 ## Local app bundle
 
@@ -28,7 +43,7 @@ open .native/Lemma.app
 
 This creates a local development app bundle. Its executable contains the absolute package and existing Node paths from `runtime.json`, and it loads the service and assets from that package. Moving the checkout or replacing the recorded Node installation requires preparing the runtime configuration, rebuilding, and recreating the bundle. The helper does not sign, notarize, install, or publish the app.
 
-The service serves the compiled frontend from `dist/web` when using the package build, or transpiles the source frontend in source mode. `frontendDist` names the web directory for Tauri configuration; installed copies use its absolute path. The desktop window always loads `http://127.0.0.1:4317`. Custom service ports are for browser development and the CLI. The launcher resolves relative `LEMMA_DATA_DIR` and `LEMMA_LEAN_PROJECT` paths before starting Cargo, so desktop and independently launched services use the same directories.
+The service serves the compiled frontend from `dist/web` when using the package build, or transpiles the source frontend in source mode. `frontendDist` names the web directory for Tauri configuration; installed copies use its absolute path. The desktop window always loads `http://127.0.0.1:4317`. Custom service ports are for browser development and the CLI. The launcher resolves relative `LEMMA_DATA_DIR` and `LEMMA_LEAN_PROJECT` paths before starting the app, so desktop and independently launched services use the same directories.
 
 ## App icon
 
@@ -44,7 +59,7 @@ The exporter writes a 1024×1024 `src-tauri/icons/icon.png` with transparent pad
 
 ## Service ownership
 
-Before starting a service, the shell checks its bounded `/api/health` response. It reuses a service only when its application marker, protocol, and workspace path match. An incompatible process on port 4317 causes startup to fail rather than being stopped or replaced.
+Before starting a service, the shell checks its bounded `/api/health` response. It reuses a service only when its application marker, protocol, and selected data directory match. An incompatible process on port 4317 causes startup to fail rather than being stopped or replaced.
 
 For an owned service, the shell retains its only stdin pipe writer. Normal Quit or closing the main window returns from the Tauri event loop, closes that pipe, and reaps the child. The Node service treats EOF as shutdown and cancels owned proof work. If the child does not finish within three seconds, the shell kills and reaps it. Unexpected native process death also closes the operating system pipe. A service started independently with `lemma serve` is adopted without ownership and remains running when the desktop app quits.
 

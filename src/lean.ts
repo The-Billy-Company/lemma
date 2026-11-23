@@ -435,7 +435,7 @@ async function resolveLeanEnvironment(signal?: AbortSignal): Promise<ResolvedEnv
       });
     }
   } catch (error: unknown) {
-    return unavailable(`Lean project configuration is unavailable: ${error instanceof Error ? error.message : 'read failed'}`);
+    return unavailable(`Lean project configuration is unavailable: ${error instanceof Error ? error.message : 'read failed'}. Run lemma setup-lean to prepare it.`);
   }
   const installed = join(homedir(), '.local', 'share', 'mise', 'installs', 'github-leanprover-lean4', expectedVersion, 'bin');
   const configured = process.env.LEMMA_LEAN;
@@ -448,7 +448,7 @@ async function resolveLeanEnvironment(signal?: AbortSignal): Promise<ResolvedEnv
   const configuredLake = process.env.LEMMA_LAKE;
   report.lake = await executableAt(configuredLake === undefined ? [join(installed, 'lake'), join(dirname(executable), 'lake')] : [configuredLake]);
   if (report.lake === null) return unavailable(`Lake ${expectedVersion} is unavailable. Point LEMMA_LAKE to the matching existing executable.`);
-  if (report.libraries.some(library => !library.source || !library.compiled)) return unavailable('Project-local Mathlib/CSLib sources or compiled artifacts are missing. Complete the documented lean/ setup; checking never downloads dependencies.');
+  if (report.libraries.some(library => !library.source || !library.compiled)) return unavailable('Project-local Mathlib/CSLib sources or compiled artifacts are missing. Run lemma setup-lean to prepare them; checking never downloads dependencies.');
   const lake = await runBounded(report.lake, ['env'], projectRoot, 5000, signal);
   if (lake.code !== 0 || lake.reason !== null) return unavailable(lake.reason ?? 'Lake could not resolve the project environment.');
   const variables: NodeJS.ProcessEnv = {};

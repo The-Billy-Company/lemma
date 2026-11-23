@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:net';
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,7 +53,7 @@ async function ready(server: ChildProcess, url: string, output: () => string): P
 }
 
 test('packed CLI installs globally and works outside the checkout without development dependencies', { timeout: 60_000, skip: process.platform === 'win32' }, async context => {
-  const directory = await mkdtemp(join(tmpdir(), 'lemma-install-test-'));
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'lemma-install-test-')));
   const prefix = join(directory, 'prefix');
   const caller = join(directory, 'another directory');
   const home = join(directory, 'home');
@@ -64,9 +64,20 @@ test('packed CLI installs globally and works outside the checkout without develo
   let service: ChildProcess | undefined;
   context.after(async () => {
     if (service) await stop(service);
+    if (process.platform === 'darwin') {
+      await run('/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister', ['-u', join(home, 'Applications', 'Lemma.app')], caller, process.env);
+    }
     await rm(directory, { recursive: true, force: true });
   });
-  const environment = { ...process.env, HOME: home, XDG_DATA_HOME: xdgData, PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}` };
+  const environment: NodeJS.ProcessEnv = {
+    ...process.env, HOME: home, XDG_DATA_HOME: xdgData,
+    PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}`,
+    LEMMA_APPLICATIONS_DIR: join(home, 'Applications'), LEMMA_SKIP_DESKTOP_INSTALL: '0',
+  };
+  delete environment.LEMMA_DATA_DIR;
+  delete environment.LEMMA_LEAN_PROJECT;
+  // A tiny real Mach-O executable exercises bundling/signing without rebuilding Rust.
+  if (process.platform === 'darwin') environment.LEMMA_DESKTOP_BINARY = '/usr/bin/true';
   const npm = (args: string[], cwd = root): Promise<Result> => process.env.npm_execpath === undefined
     ? run('npm', args, cwd, environment)
     : run(process.execPath, [process.env.npm_execpath, ...args], cwd, environment);
@@ -81,12 +92,33 @@ test('packed CLI installs globally and works outside the checkout without develo
     assert.ok(typeof file === 'object' && file !== null && 'path' in file && typeof file.path === 'string');
     assert.doesNotMatch(file.path, /(?:^|\/)(?:node_modules|data|target|\.lake|\.cache|\.native)(?:\/|$)|\.test\.[cm]?[jt]s$|(?:^|\/)runtime\.json$|\.ts$/);
   }
-  const installed = await npm(['install', '--global', '--prefix', prefix, '--ignore-scripts', '--no-audit', '--no-fund', join(directory, metadata.filename)], caller);
+  const installed = await npm(['install', '--global', '--prefix', prefix, '--no-audit', '--no-fund', join(directory, metadata.filename)], caller);
   assert.equal(installed.code, 0, installed.stderr);
-  const packageRoot = join(prefix, 'lib', 'node_modules', 'lemma');
-  assert.equal((await lstat(packageRoot)).isSymbolicLink(), false, 'Exercise a real install under node_modules, where native TypeScript stripping is unsupported.');
+  const installedPackage = join(prefix, 'lib', 'node_modules', 'lemma');
+  assert.equal((await lstat(installedPackage)).isSymbolicLink(), false, 'Exercise a real install under node_modules, where native TypeScript stripping is unsupported.');
+  const packageRoot = await realpath(installedPackage);
+  await assert.rejects(lstat(join(packageRoot, 'node_modules', 'typescript')), { code: 'ENOENT' });
   const manifest: unknown = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'));
   assert.ok(typeof manifest === 'object' && manifest !== null && 'version' in manifest && typeof manifest.version === 'string');
+  const applicationPath = join(home, 'Applications', 'Lemma.app');
+  if (process.platform === 'darwin') {
+    const contents = join(applicationPath, 'Contents');
+    const resources = join(contents, 'Resources');
+    const app = join(resources, 'app');
+    assert.ok((await lstat(join(contents, 'MacOS', 'Lemma'))).isFile(), 'The global npm install must install the desktop app in the same operation.');
+    const version = await run('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', '-o', '-', join(contents, 'Info.plist')], caller, environment);
+    assert.equal(version.code, 0, version.stderr);
+    assert.equal(version.stdout.trim(), manifest.version);
+    assert.deepEqual(JSON.parse(await readFile(join(resources, 'runtime.json'), 'utf8')), {
+      workspaceRoot: 'app', nodePath: process.execPath, dataDirectory: userData, leanProjectRoot: join(userData, 'lean'),
+    });
+    for (const file of ['package.json', 'dist/src/server.js', 'dist/src/model.js', 'dist/web/index.html', 'dist/web/style.css', 'dist/web/app.js', 'lean/lean-toolchain', 'lean/lakefile.toml', 'lean/lake-manifest.json']) {
+      assert.ok((await lstat(join(app, file))).isFile(), `The installed app needs its own runtime asset ${file}.`);
+    }
+    for (const omitted of ['src', 'node_modules', 'lean/.lake', 'lean/.cache']) {
+      await assert.rejects(lstat(join(app, omitted)), { code: 'ENOENT' });
+    }
+  }
 
   const port = await unusedPort();
   const url = `http://127.0.0.1:${port}`;
@@ -96,6 +128,23 @@ test('packed CLI installs globally and works outside the checkout without develo
     LEMMA_DATA_DIR: join(directory, 'data'), LEMMA_PORT: String(port), LEMMA_URL: url,
   };
   const cli = (args: string[]): Promise<Result> => run('lemma', args, caller, env);
+  if (process.platform === 'darwin') {
+    const helpers = join(directory, 'helpers');
+    const opened = join(directory, 'open.json');
+    await mkdir(helpers);
+    const open = join(helpers, 'open');
+    await writeFile(open, '#!/usr/bin/env node\nimport { writeFileSync } from "node:fs";\nwriteFileSync(process.env.LEMMA_TEST_OPEN_LOG, JSON.stringify(process.argv.slice(2)));\n');
+    await chmod(open, 0o755);
+    const launched = await run('lemma', ['desktop'], caller, {
+      ...env, PATH: `${helpers}${delimiter}${env.PATH}`, LEMMA_TEST_OPEN_LOG: opened,
+      LEMMA_DATA_DIR: 'relative data', LEMMA_LEAN_PROJECT: 'relative lean',
+    });
+    assert.equal(launched.code, 0, launched.stderr);
+    assert.deepEqual(JSON.parse(await readFile(opened, 'utf8')), [
+      '--env', `LEMMA_DATA_DIR=${join(caller, 'relative data')}`,
+      '--env', `LEMMA_LEAN_PROJECT=${join(caller, 'relative lean')}`, applicationPath,
+    ]);
+  }
   for (const option of ['--version', '-v', 'version']) {
     const result = await cli([option]);
     assert.equal(result.code, 0, result.stderr);

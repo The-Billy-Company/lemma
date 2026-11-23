@@ -1,74 +1,36 @@
 // @ts-check
-import { spawn } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { cp, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { packageRoot as workspaceRoot, userDataRoot, dataDirectory, leanProjectDirectory } from '../src/runtime.ts';
+import { dataDirectory, leanProjectDirectory } from '../src/runtime.ts';
+import { prepareNativeProject, runCargo } from './native.mjs';
+import { applicationPath, installDesktop } from './install-desktop.mjs';
 
-const sourceRoot = join(workspaceRoot, 'src-tauri');
-// Installed packages may be read-only. Keep native build products in user storage.
-const installed = !existsSync(join(workspaceRoot, 'src', 'server.ts'));
-const nativeRoot = installed ? join(userDataRoot, 'desktop', 'src-tauri') : sourceRoot;
-const argumentsList = process.argv.slice(2);
-if (argumentsList.length > 1 || (argumentsList.length === 1 && argumentsList[0] !== '--prepare')) {
-  console.error('Usage: lemma desktop [--prepare]');
+const args = process.argv.slice(2);
+if (args.length > 1 || (args.length === 1 && !['--prepare', '--dev', '--help', '-h'].includes(args[0] ?? ''))) {
+  console.error('Usage: lemma desktop [--prepare | --dev]');
   process.exitCode = 1;
+} else if (args[0] === '--help' || args[0] === '-h') {
+  console.log('Usage: lemma desktop [--prepare | --dev]\n\nOpen the installed Lemma app. --dev runs the native shell from source.');
+} else if (args[0] === '--prepare' || args[0] === '--dev') {
+  const { nativeRoot, configPath } = await prepareNativeProject();
+  if (args[0] === '--prepare') console.log(`Prepared ${configPath}`);
+  else process.exitCode = await runCargo(['run', '--locked', '--jobs', '2', '--manifest-path', join(nativeRoot, 'Cargo.toml')]);
+} else if (process.platform !== 'darwin') {
+  throw new Error('The Lemma desktop app currently supports macOS. Use lemma serve for the browser workspace.');
 } else {
-  await mkdir(nativeRoot, { recursive: true });
-  if (installed) {
-    for (const file of ['Cargo.toml', 'Cargo.lock', 'build.rs', 'src', 'icons']) {
-      await cp(join(sourceRoot, file), join(nativeRoot, file), { recursive: true });
+  let response;
+  try { response = await fetch('http://127.0.0.1:4317/api/health', { signal: AbortSignal.timeout(1000) }); }
+  catch { /* No service is running yet; the native shell will check again. */ }
+  if (response !== undefined) {
+    const health = await response.json().catch(() => undefined);
+    if (!response.ok || health === null || typeof health !== 'object' || health.application !== 'lemma' || health.protocolVersion !== 1) throw new Error('Port 4317 is occupied by an incompatible service. Stop it before opening Lemma.');
+    if (typeof health.dataDirectory === 'string' && health.dataDirectory !== dataDirectory) {
+      throw new Error(`Lemma is already running with workspace ${health.dataDirectory}. Quit it before opening ${dataDirectory}.`);
     }
-    const config = JSON.parse(await readFile(join(sourceRoot, 'tauri.conf.json'), 'utf8'));
-    config.build.frontendDist = join(workspaceRoot, 'web');
-    await writeFile(join(nativeRoot, 'tauri.conf.json'), JSON.stringify(config, null, 2) + '\n');
   }
-  const configPath = join(nativeRoot, 'runtime.json');
-  await writeFile(`${configPath}.tmp`, JSON.stringify({ workspaceRoot, nodePath: process.execPath }, null, 2) + '\n');
-  await rename(`${configPath}.tmp`, configPath);
-  if (argumentsList[0] === '--prepare') {
-    console.log(`Prepared ${configPath}`);
-  } else {
-    const child = spawn('cargo', ['run', '--jobs', '2', '--manifest-path', join(nativeRoot, 'Cargo.toml')], {
-      cwd: workspaceRoot,
-      env: { ...process.env, LEMMA_DATA_DIR: dataDirectory, LEMMA_LEAN_PROJECT: leanProjectDirectory() },
-      stdio: 'inherit',
-      detached: process.platform !== 'win32',
-    });
-    /** @type {ReturnType<typeof setTimeout> | undefined} */
-    let escalation;
-    /** @param {NodeJS.Signals} signal */
-    const terminate = (signal) => {
-      const pid = child.pid;
-      if (pid === undefined) return;
-      try {
-        if (process.platform === 'win32') child.kill(signal);
-        else process.kill(-pid, signal);
-      } catch (error) {
-        if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error;
-      }
-    };
-    /** @param {NodeJS.Signals} signal */
-    const forward = (signal) => {
-      terminate(signal);
-      if (escalation === undefined) {
-        escalation = setTimeout(() => terminate('SIGKILL'), 3000);
-        escalation.unref();
-      }
-    };
-    const onInterrupt = () => forward('SIGINT');
-    const onTerminate = () => forward('SIGTERM');
-    process.once('SIGINT', onInterrupt);
-    process.once('SIGTERM', onTerminate);
-    child.once('error', (error) => {
-      console.error(`Cannot launch Lemma: ${error.message}`);
-      process.exitCode = 1;
-    });
-    child.once('close', (code, signal) => {
-      if (escalation !== undefined) clearTimeout(escalation);
-      process.removeListener('SIGINT', onInterrupt);
-      process.removeListener('SIGTERM', onTerminate);
-      process.exitCode = code ?? (signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 1);
-    });
-  }
+  if (!existsSync(join(applicationPath, 'Contents', 'MacOS', 'Lemma'))) await installDesktop();
+  const result = spawnSync('open', ['--env', `LEMMA_DATA_DIR=${dataDirectory}`, '--env', `LEMMA_LEAN_PROJECT=${leanProjectDirectory()}`, applicationPath], { stdio: 'inherit' });
+  if (result.error) throw result.error;
+  process.exitCode = result.status ?? 1;
 }

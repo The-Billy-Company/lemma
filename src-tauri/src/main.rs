@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent, menu::Menu};
 
 fn run() -> Result<i32, Box<dyn std::error::Error>> {
-    let runtime: RuntimeConfig = serde_json::from_str(include_str!("../runtime.json"))?;
+    let runtime = RuntimeConfig::load()?;
     let mut backend = Backend::connect(&runtime)?;
     let app = tauri::Builder::default()
         .menu(Menu::default)

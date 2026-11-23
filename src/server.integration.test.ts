@@ -67,7 +67,7 @@ test('server isolates persistence, coalesces checks, and never publishes stale p
     await delay(20);
   }
   const post = (path: string, value: unknown): Promise<Response> => fetch(`${url}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value), signal: AbortSignal.timeout(15_000) });
-  assert.deepEqual(await (await fetch(`${url}/api/health`)).json(), { application: 'lemma', protocolVersion: 1, workspaceRoot: root, pid: child.pid });
+  assert.deepEqual(await (await fetch(`${url}/api/health`)).json(), { application: 'lemma', protocolVersion: 1, workspaceRoot: root, dataDirectory: data, pid: child.pid });
   const runtimeModule = await fetch(`${url}/src/model.ts`);
   assert.equal(runtimeModule.status, 200);
   assert.match(runtimeModule.headers.get('content-type') ?? '', /javascript/);

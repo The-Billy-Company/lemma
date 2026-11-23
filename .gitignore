@@ -2,6 +2,7 @@ data/
 *.log
 node_modules/
 dist/
+.lemma-build-*/
 *.tgz
 src-tauri/runtime.json
 src-tauri/target/

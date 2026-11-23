@@ -7,6 +7,6 @@
     "rootDir": ".",
     "rewriteRelativeImportExtensions": true
   },
-  "include": ["src/**/*.ts", "web/**/*.ts", "tools/desktop.mjs", "tools/lean-setup.mjs"],
+  "include": ["src/**/*.ts", "web/**/*.ts", "tools/desktop.mjs", "tools/lean-setup.mjs", "tools/native.mjs", "tools/install-desktop.mjs"],
   "exclude": ["src/**/*.test.ts"]
 }

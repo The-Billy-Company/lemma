@@ -28,6 +28,7 @@ interface Health {
   application: 'lemma';
   protocolVersion: 1;
   workspaceRoot: string;
+  dataDirectory: string;
   pid: number;
 }
 let proof: Proof = { status: 'idle', revision: workspace.revision, diagnostics: '', durationMs: 0, version: null };
@@ -146,7 +147,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   if (origin && !new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]).has(origin)) { sendJson(response, 403, { error: 'This workspace accepts its own origin only.' }); return; }
   const path = new URL(request.url ?? '/', `http://127.0.0.1:${port}`).pathname;
   if (request.method === 'GET' && path === '/api/health') {
-    const health: Health = { application: 'lemma', protocolVersion: 1, workspaceRoot: root, pid: process.pid };
+    const health: Health = { application: 'lemma', protocolVersion: 1, workspaceRoot: root, dataDirectory: data, pid: process.pid };
     sendJson(response, 200, health); return;
   }
   if (request.method === 'GET' && path === '/api/state') { sendJson(response, 200, snapshot()); return; }

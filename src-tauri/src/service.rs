@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,6 +15,91 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct RuntimeConfig {
     workspace_root: PathBuf,
     node_path: PathBuf,
+    data_directory: Option<PathBuf>,
+    lean_project_root: Option<PathBuf>,
+}
+
+impl RuntimeConfig {
+    pub fn load() -> io::Result<Self> {
+        Self::load_for_executable(&std::env::current_exe()?, include_str!("../runtime.json"))
+    }
+
+    fn load_for_executable(executable: &Path, embedded: &str) -> io::Result<Self> {
+        let resources = executable
+            .parent()
+            .and_then(Path::parent)
+            .map(|contents| contents.join("Resources"));
+        if let Some(resources) = resources {
+            match fs::read_to_string(resources.join("runtime.json")) {
+                Ok(source) => return Self::from_json(&source, Some(&resources)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Self::from_json(embedded, None)
+    }
+
+    fn from_json(source: &str, resources: Option<&Path>) -> io::Result<Self> {
+        let mut runtime: Self = serde_json::from_str(source).map_err(io::Error::other)?;
+        if !runtime.workspace_root.is_absolute() {
+            let resources = resources.ok_or_else(|| {
+                io::Error::other("The embedded workspaceRoot must be an absolute path.")
+            })?;
+            runtime.workspace_root = resources.join(&runtime.workspace_root);
+        }
+        runtime.workspace_root = normalized_absolute_path(&runtime.workspace_root)?;
+        runtime.node_path = normalized_absolute_path(&runtime.node_path)?;
+        runtime.data_directory = runtime
+            .data_directory
+            .as_deref()
+            .map(normalized_absolute_path)
+            .transpose()?;
+        runtime.lean_project_root = runtime
+            .lean_project_root
+            .as_deref()
+            .map(normalized_absolute_path)
+            .transpose()?;
+        Ok(runtime)
+    }
+}
+
+fn normalized_absolute_path(path: &Path) -> io::Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(io::Error::other(format!(
+            "Runtime paths must be absolute: {}",
+            path.display()
+        )));
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(io::Error::other("A runtime path goes above its root."));
+                }
+            }
+            component => normalized.push(component.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
+fn selected_runtime_path(
+    environment: Option<PathBuf>,
+    configured: Option<&Path>,
+) -> io::Result<Option<PathBuf>> {
+    environment
+        .or_else(|| configured.map(Path::to_path_buf))
+        .map(|path| {
+            let absolute = if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir()?.join(path)
+            };
+            normalized_absolute_path(&absolute)
+        })
+        .transpose()
 }
 
 #[derive(Deserialize)]
@@ -23,13 +108,19 @@ struct Health {
     application: String,
     protocol_version: u32,
     workspace_root: PathBuf,
+    data_directory: Option<PathBuf>,
     pid: u32,
 }
 
-fn matches_health(value: &Health, root: &Path) -> bool {
+fn matches_health(value: &Health, root: &Path, data_directory: Option<&Path>) -> bool {
     value.application == "lemma"
         && value.protocol_version == 1
-        && value.workspace_root == root
+        && match (data_directory, value.data_directory.as_deref()) {
+            (Some(expected), Some(actual)) => {
+                normalized_absolute_path(actual).is_ok_and(|actual| actual == expected)
+            }
+            _ => value.workspace_root == root,
+        }
         && value.pid > 0
 }
 
@@ -46,7 +137,7 @@ fn native_state_directory(root: &Path, data_directory: Option<&Path>) -> PathBuf
     data_directory.unwrap_or(root).join(".native")
 }
 
-fn health(root: &Path) -> io::Result<bool> {
+fn health(root: &Path, data_directory: Option<&Path>) -> io::Result<bool> {
     let address: SocketAddr = ADDRESS.parse().map_err(io::Error::other)?;
     let mut stream = match TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
         Ok(stream) => stream,
@@ -83,7 +174,7 @@ fn health(root: &Path) -> io::Result<bool> {
     let marker: Health = serde_json::from_str(body).map_err(|_| {
         io::Error::other("Port 4317 is occupied by a service that does not identify as Lemma.")
     })?;
-    if !matches_health(&marker, root) {
+    if !matches_health(&marker, root, data_directory) {
         return Err(io::Error::other(
             "Port 4317 belongs to a different Lemma workspace or protocol.",
         ));
@@ -103,13 +194,20 @@ impl Backend {
                 "Run lemma desktop to prepare absolute runtime paths.",
             ));
         }
-        if health(&runtime.workspace_root)? {
+        let data_directory = selected_runtime_path(
+            std::env::var_os("LEMMA_DATA_DIR").map(PathBuf::from),
+            runtime.data_directory.as_deref(),
+        )?;
+        let lean_project_root = selected_runtime_path(
+            std::env::var_os("LEMMA_LEAN_PROJECT").map(PathBuf::from),
+            runtime.lean_project_root.as_deref(),
+        )?;
+        if health(&runtime.workspace_root, data_directory.as_deref())? {
             return Ok(Self {
                 child: None,
                 stdin: None,
             });
         }
-        let data_directory = std::env::var_os("LEMMA_DATA_DIR").map(PathBuf::from);
         let state_dir = native_state_directory(&runtime.workspace_root, data_directory.as_deref());
         fs::create_dir_all(&state_dir)?;
         let log_path = state_dir.join("desktop.log");
@@ -120,7 +218,8 @@ impl Backend {
             .create(true)
             .append(true)
             .open(&log_path)?;
-        let mut child = Command::new(&runtime.node_path)
+        let mut command = Command::new(&runtime.node_path);
+        command
             .args(["--disable-warning=ExperimentalWarning"])
             .arg(server_entrypoint(&runtime.workspace_root))
             .current_dir(&runtime.workspace_root)
@@ -128,8 +227,14 @@ impl Backend {
             .env("LEMMA_PORT", "4317")
             .stdin(Stdio::piped())
             .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log))
-            .spawn()?;
+            .stderr(Stdio::from(log));
+        if let Some(data) = data_directory.as_deref() {
+            command.env("LEMMA_DATA_DIR", data);
+        }
+        if let Some(project) = lean_project_root.as_deref() {
+            command.env("LEMMA_LEAN_PROJECT", project);
+        }
+        let mut child = command.spawn()?;
         let stdin = child.stdin.take();
         let mut backend = Self {
             child: Some(child),
@@ -147,7 +252,7 @@ impl Backend {
                     log_path.display()
                 )));
             }
-            match health(&runtime.workspace_root) {
+            match health(&runtime.workspace_root, data_directory.as_deref()) {
                 Ok(true) => return Ok(backend),
                 Ok(false) => {}
                 Err(error)
@@ -199,6 +304,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn runtime_loads_portable_bundle_configuration_before_embedded_defaults() -> io::Result<()> {
+        let directory = std::env::temp_dir().join(format!(
+            "lemma-runtime-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_nanos()
+        ));
+        let contents = directory.join("Lemma.app/Contents");
+        let resources = contents.join("Resources");
+        let executable = contents.join("MacOS/Lemma");
+        fs::create_dir_all(&resources)?;
+        let embedded = r#"{"workspaceRoot":"/old/checkout","nodePath":"/old/node"}"#;
+        let fallback = RuntimeConfig::load_for_executable(&executable, embedded)?;
+        assert_eq!(fallback.workspace_root, Path::new("/old/checkout"));
+        fs::write(
+            resources.join("runtime.json"),
+            r#"{"workspaceRoot":"app","nodePath":"/installed/node","dataDirectory":"/user/data","leanProjectRoot":"/user/lean"}"#,
+        )?;
+        let installed = RuntimeConfig::load_for_executable(&executable, embedded)?;
+        assert_eq!(installed.workspace_root, resources.join("app"));
+        assert_eq!(installed.node_path, Path::new("/installed/node"));
+        assert_eq!(
+            installed.data_directory.as_deref(),
+            Some(Path::new("/user/data"))
+        );
+        assert_eq!(
+            installed.lean_project_root.as_deref(),
+            Some(Path::new("/user/lean"))
+        );
+        fs::write(resources.join("runtime.json"), "invalid JSON")?;
+        assert!(RuntimeConfig::load_for_executable(&executable, embedded).is_err());
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_requires_absolute_paths_and_normalizes_bundle_locations() -> io::Result<()> {
+        assert!(
+            RuntimeConfig::from_json(r#"{"workspaceRoot":"app","nodePath":"/node"}"#, None,)
+                .is_err()
+        );
+        for source in [
+            r#"{"workspaceRoot":"/app","nodePath":"node"}"#,
+            r#"{"workspaceRoot":"/app","nodePath":"/node","dataDirectory":"data"}"#,
+            r#"{"workspaceRoot":"/app","nodePath":"/node","leanProjectRoot":"lean"}"#,
+        ] {
+            assert!(RuntimeConfig::from_json(source, Some(Path::new("/Resources"))).is_err());
+        }
+        let runtime = RuntimeConfig::from_json(
+            r#"{"workspaceRoot":"app/../app","nodePath":"/tools/../node"}"#,
+            Some(Path::new("/Resources")),
+        )?;
+        assert_eq!(runtime.workspace_root, Path::new("/Resources/app"));
+        assert_eq!(runtime.node_path, Path::new("/node"));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_environment_overrides_installed_defaults_without_global_mutation() -> io::Result<()>
+    {
+        let configured = Path::new("/installed/data");
+        assert_eq!(
+            selected_runtime_path(Some(PathBuf::from("/override/data")), Some(configured))?,
+            Some(PathBuf::from("/override/data"))
+        );
+        assert_eq!(
+            selected_runtime_path(None, Some(configured))?,
+            Some(configured.into())
+        );
+        assert_eq!(selected_runtime_path(None, None)?, None);
+        assert_eq!(
+            selected_runtime_path(Some(PathBuf::from("research")), None)?,
+            Some(normalized_absolute_path(
+                &std::env::current_dir()?.join("research")
+            )?)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn native_state_directory_uses_configured_data_with_legacy_workspace_fallback() {
         let root = Path::new("/workspace/lemma");
         let data = Path::new("/user/lemma-data");
@@ -238,17 +425,37 @@ mod tests {
             application: "lemma".into(),
             protocol_version: 1,
             workspace_root: root.into(),
+            data_directory: None,
             pid: 42,
         };
-        assert!(matches_health(&marker, root));
+        assert!(matches_health(&marker, root, None));
         marker.protocol_version = 2;
-        assert!(!matches_health(&marker, root));
+        assert!(!matches_health(&marker, root, None));
         marker.protocol_version = 1;
         marker.workspace_root = "/other".into();
-        assert!(!matches_health(&marker, root));
+        assert!(!matches_health(&marker, root, None));
         marker.workspace_root = root.into();
         marker.application = "other".into();
-        assert!(!matches_health(&marker, root));
+        assert!(!matches_health(&marker, root, None));
+    }
+
+    #[test]
+    fn health_matches_shared_data_across_app_copies_and_rejects_different_data() {
+        let root = Path::new("/npm/lemma");
+        let data = Path::new("/user/lemma-data");
+        let mut marker = Health {
+            application: "lemma".into(),
+            protocol_version: 1,
+            workspace_root: "/Applications/Lemma.app/Contents/Resources/app".into(),
+            data_directory: Some(data.into()),
+            pid: 42,
+        };
+        assert!(matches_health(&marker, root, Some(data)));
+        marker.workspace_root = root.into();
+        marker.data_directory = Some("/different/data".into());
+        assert!(!matches_health(&marker, root, Some(data)));
+        marker.data_directory = None;
+        assert!(matches_health(&marker, root, Some(data)));
     }
 
     #[test]
