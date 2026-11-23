@@ -11,7 +11,20 @@ type ActionBody =
   | { type: 'move'; id: string; beforeId: string | null }
   | { type: 'title'; text: string }
   | { type: 'reset' };
-export type Action = ActionBody & { actor?: Actor };
+export type SingleAction = ActionBody & { actor?: Actor };
+export type Action = (ActionBody | { type: 'batch'; actions: SingleAction[] }) & { actor?: Actor; ifRevision?: number };
+
+export class RevisionConflict extends Error {
+  expectedRevision: number;
+  currentRevision: number;
+
+  constructor(expectedRevision: number, currentRevision: number) {
+    super(`Workspace revision changed: expected ${expectedRevision}, current ${currentRevision}. Read the current workspace before editing again.`);
+    this.name = 'RevisionConflict';
+    this.expectedRevision = expectedRevision;
+    this.currentRevision = currentRevision;
+  }
+}
 const BLOCK_KINDS: readonly BlockKind[] = ['text', 'definition', 'theorem', 'example'];
 
 function record(value: unknown, label: string): Record<string, unknown> {
@@ -74,29 +87,55 @@ function parsePatch(value: unknown): BlockPatch {
 export function parseAction(value: unknown): Action {
   const input = record(value, 'Action');
   const actor = input.actor === undefined ? 'user' : choice(input.actor, ['user', 'cli', 'system'], 'Actor');
-  const allowed = (fields: string[]): void => keys(input, ['type', 'actor', ...fields], 'action');
+  const metadata: { actor: Actor; ifRevision?: number } = { actor };
+  if ('ifRevision' in input) metadata.ifRevision = natural(input.ifRevision, 'Expected revision');
+  const allowed = (fields: string[]): void => keys(input, ['type', 'actor', 'ifRevision', ...fields], 'action');
   switch (input.type) {
     case 'add': {
       allowed(['kind', 'title', 'content', 'lean']);
-      const result: Extract<Action, { type: 'add' }> = { type: 'add', kind: choice(input.kind, BLOCK_KINDS, 'Kind'), actor };
+      const result: Extract<Action, { type: 'add' }> = { type: 'add', kind: choice(input.kind, BLOCK_KINDS, 'Kind'), ...metadata };
       if ('title' in input) result.title = text(input.title, 'Title', 160, true);
       if ('content' in input) result.content = text(input.content, 'Content', 40_000, true);
       if ('lean' in input) result.lean = text(input.lean, 'Lean source', 40_000, true);
       return result;
     }
-    case 'update': allowed(['id', 'patch']); return { type: 'update', id: identifier(input.id, 'Block id'), patch: parsePatch(input.patch), actor };
-    case 'remove': allowed(['id']); return { type: 'remove', id: identifier(input.id, 'Block id'), actor };
-    case 'move': allowed(['id', 'beforeId']); return { type: 'move', id: identifier(input.id, 'Block id'), beforeId: input.beforeId === null ? null : identifier(input.beforeId, 'Before id'), actor };
-    case 'title': allowed(['text']); return { type: 'title', text: text(input.text, 'Title', 160), actor };
-    case 'reset': allowed([]); return { type: 'reset', actor };
+    case 'update': allowed(['id', 'patch']); return { type: 'update', id: identifier(input.id, 'Block id'), patch: parsePatch(input.patch), ...metadata };
+    case 'remove': allowed(['id']); return { type: 'remove', id: identifier(input.id, 'Block id'), ...metadata };
+    case 'move': allowed(['id', 'beforeId']); return { type: 'move', id: identifier(input.id, 'Block id'), beforeId: input.beforeId === null ? null : identifier(input.beforeId, 'Before id'), ...metadata };
+    case 'title': allowed(['text']); return { type: 'title', text: text(input.text, 'Title', 160), ...metadata };
+    case 'reset': allowed([]); return { type: 'reset', ...metadata };
+    case 'batch': {
+      allowed(['actions']);
+      if (!Array.isArray(input.actions) || input.actions.length < 1 || input.actions.length > 128) throw new Error('Batch actions must be an array of 1 to 128 entries.');
+      const actions = input.actions.map((value: unknown): SingleAction => {
+        const child = record(value, 'Batch action');
+        if (child.type === 'batch') throw new Error('Nested batches are not supported.');
+        if ('ifRevision' in child) throw new Error('Set ifRevision on the batch, not its individual actions.');
+        const action = parseAction(child);
+        if (action.type === 'batch') throw new Error('Nested batches are not supported.');
+        return action;
+      });
+      return { type: 'batch', actions, ...metadata };
+    }
     default: throw new Error('Unknown action type.');
   }
+}
+export function parseCheckRequest(value: unknown): { ifRevision?: number } {
+  const input = record(value, 'Check request');
+  keys(input, ['ifRevision'], 'check request');
+  return 'ifRevision' in input ? { ifRevision: natural(input.ifRevision, 'Expected revision') } : {};
 }
 export function initialWorkspace(): Workspace {
   return { revision: 0, title: 'Untitled', blocks: [], events: [{ id: 'event-0', revision: 0, at: new Date().toISOString(), actor: 'system', message: 'Workspace ready.' }] };
 }
 export function applyAction(workspace: Workspace, rawAction: Action, actor?: Actor): Workspace {
   const action = parseAction(rawAction);
+  if (action.ifRevision !== undefined && action.ifRevision !== workspace.revision) throw new RevisionConflict(action.ifRevision, workspace.revision);
+  if (action.type === 'batch') {
+    let candidate = workspace;
+    for (const child of action.actions) candidate = applyAction(candidate, child, actor ?? action.actor);
+    return candidate;
+  }
   let next: Workspace = { ...workspace, blocks: workspace.blocks.map((block) => ({ ...block })), events: [...workspace.events] };
   let message: string;
   const get = (id: string): Block => {

@@ -1,5 +1,10 @@
 # Working in this repository
 
+## Shared mathematical workspace
+
+- Agents collaborate with the user as external CLI clients; Lemma does not host agents. Read the live workspace through `lemma status --json` or `lemma get <id> --json`, and use `lemma watch --json` to observe saved changes.
+- When a mutation depends on a snapshot, pass its revision with `--if-revision`. On a conflict, read the current state and reconcile before submitting again.
+
 ## Scope and authority
 
 - Use the requested outcome and applicable repository guidance to define the scope. Read the relevant local documentation and existing implementation before choosing tools or changing behavior.

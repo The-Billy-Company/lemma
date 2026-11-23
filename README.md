@@ -39,6 +39,52 @@ Run `lemma --help` for all commands. File arguments resolve from your current di
 
 New installations store notebooks outside the package: `~/Library/Application Support/Lemma` on macOS, `$XDG_DATA_HOME/lemma` (or `~/.local/share/lemma`) on Linux, and `%LOCALAPPDATA%\Lemma` on Windows. `LEMMA_DATA_DIR` selects another workspace directory. An existing checkout's `data/workspace.json` remains in use when running that checkout or linking it for development.
 
+## CLI collaboration
+
+Agents run outside Lemma and work alongside you through the CLI. Read `lemma status --json` for the complete workspace, proof status, generated Lean source, and conversion details. `lemma get <id> --json` returns one block and its workspace revision; without `--json`, it prints the block's contents.
+
+Use the revision from a read as a precondition when writing. Every mutation accepts `--if-revision <n>` and `--json`, including `add`, `set`, `remove`, `move`, `title`, `reset`, `compile`, and `batch`:
+
+```sh
+lemma get a-claim --json
+# If the returned revision is 12:
+lemma set a-claim --content-file claim.txt --if-revision 12 --json
+```
+
+If someone changes the workspace first, the write returns a conflict without applying it. Read the current state, reconcile the changes, and submit against the new revision. This explicit precondition covers the whole workspace, including edits to other blocks and ordering. Omitting it preserves the existing unconditional-write behavior.
+
+Successful JSON mutations print one state envelope, with the resulting `workspace.revision` and assigned block IDs in `workspace.blocks`. `compile --json` prints the final checked state once. Inspect `proof.status` before treating output as successful verification. JSON errors go to stderr as an object containing `error` and `code`; HTTP errors also include `status`. Conflicts exit with status 2; revision conflicts additionally include `expectedRevision` and `currentRevision`. Other failures exit with status 1. A failed Lean check still prints its state and diagnostics to stdout, so the submitted work remains inspectable. If a command loses its connection after submission, inspect the live workspace before retrying; the write may already have committed.
+
+Source can arrive through stdin using `--content-file -`, `--lean-file -`, or `compile -`. One command can consume stdin for only one input:
+
+```sh
+cat claim.txt | lemma set a-claim --content-file - --if-revision 12 --json
+cat claim.lean | lemma compile - --title 'A formal argument' --json
+```
+
+Submit related edits atomically with `lemma batch <file|->`. The input is a nonempty JSON array of the same action objects used by the CLI. Nested batches and per-action revision guards are rejected; the outer revision guard applies to the entire batch. Each action advances the revision and records an event, but all actions persist and appear together. Invalid actions or persistence failures leave the workspace unchanged:
+
+```sh
+lemma batch - --if-revision 12 --json <<'JSON'
+[
+  { "type": "title", "text": "A mathematical question" },
+  { "type": "update", "id": "a-claim", "patch": { "content": "A revised statement." } }
+]
+JSON
+```
+
+Wait for a collaborator's next edit without polling:
+
+```sh
+lemma watch --after 12 --once --timeout 60 --json
+```
+
+`watch --json` writes newline-delimited state envelopes, including proof updates. It starts with the current snapshot; `--after <n>` filters out snapshots at revision `n` or earlier. `--once` exits after the first matching snapshot, and `--timeout <seconds>` bounds the wait (a timeout exits with status 1 and code `timeout`). Stop an ongoing watch with Ctrl-C.
+
+Only saved changes appear in CLI reads and watches. The app saves block edits after you pause typing; title edits save when committed or when the field loses focus. Unsaved browser drafts are local to that browser.
+
+To verify an exact revision, use `lemma lean --check --if-revision <n> --json`. `compile` checks the revision containing its submitted block and reports a conflict if the workspace changes first. A failed or interrupted check retains the block; inspect it before submitting another `compile`. JSON errors after publishing include `retainedBlockId` and `publishedRevision` when available. When combining `--check` with `--out`, the exported source comes from the checked snapshot.
+
 ## Local development
 
 For a CLI linked to this checkout, run these commands once in the repository:

@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseWorkspace } from './model.ts';
 
@@ -135,15 +135,51 @@ test('packed CLI installs globally and works outside the checkout without develo
     const open = join(helpers, 'open');
     await writeFile(open, '#!/usr/bin/env node\nimport { writeFileSync } from "node:fs";\nwriteFileSync(process.env.LEMMA_TEST_OPEN_LOG, JSON.stringify(process.argv.slice(2)));\n');
     await chmod(open, 0o755);
-    const launched = await run('lemma', ['desktop'], caller, {
+    const preflight = join(directory, 'desktop-health.mjs');
+    const inspected = join(directory, 'health.json');
+    // Native launches always inspect port 4317. Isolate only that network
+    // boundary so this installed-package test never inspects a user's live app.
+    await writeFile(preflight, `import { writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+globalThis.fetch = async input => {
+  const url = String(input);
+  const mode = process.env.LEMMA_TEST_HEALTH_MODE;
+  writeFileSync(process.env.LEMMA_TEST_HEALTH_LOG, JSON.stringify({ url, mode }));
+  if (url !== 'http://127.0.0.1:4317/api/health') throw new Error('Unexpected desktop preflight URL: ' + url);
+  if (mode === 'missing') throw new TypeError('No test service is running.');
+  if (mode === 'incompatible') return Response.json({ application: 'another-service', protocolVersion: 1 });
+  if (mode === 'wrong-protocol') return Response.json({ application: 'lemma', protocolVersion: 2 });
+  if (mode === 'invalid-json') return new Response('unreadable health');
+  if (mode === 'unhealthy') return Response.json({ application: 'lemma', protocolVersion: 1 }, { status: 503 });
+  return Response.json({ application: 'lemma', protocolVersion: 1, dataDirectory: mode === 'mismatch' ? '/another/workspace' : resolve(process.env.LEMMA_DATA_DIR) });
+};
+`);
+    const launchEnvironment = {
       ...env, PATH: `${helpers}${delimiter}${env.PATH}`, LEMMA_TEST_OPEN_LOG: opened,
       LEMMA_DATA_DIR: 'relative data', LEMMA_LEAN_PROJECT: 'relative lean',
-    });
+      NODE_OPTIONS: [environment.NODE_OPTIONS, `--import=${pathToFileURL(preflight).href}`].filter(Boolean).join(' '),
+      LEMMA_TEST_HEALTH_LOG: inspected,
+    };
+    for (const mode of ['mismatch', 'incompatible', 'wrong-protocol', 'invalid-json', 'unhealthy']) {
+      const rejected = await run('lemma', ['desktop'], caller, { ...launchEnvironment, LEMMA_TEST_HEALTH_MODE: mode });
+      assert.equal(rejected.code, 1, `Desktop preflight must reject ${mode}: ${rejected.stderr}`);
+      assert.match(rejected.stderr, mode === 'mismatch' ? /already running with workspace \/another\/workspace/ : /incompatible service/);
+      await assert.rejects(readFile(opened), { code: 'ENOENT' }, 'A rejected service must not launch the native app.');
+      assert.deepEqual(JSON.parse(await readFile(inspected, 'utf8')), { url: 'http://127.0.0.1:4317/api/health', mode });
+    }
+    const launched = await run('lemma', ['desktop'], caller, { ...launchEnvironment, LEMMA_TEST_HEALTH_MODE: 'missing' });
     assert.equal(launched.code, 0, launched.stderr);
-    assert.deepEqual(JSON.parse(await readFile(opened, 'utf8')), [
+    const launchArguments = [
       '--env', `LEMMA_DATA_DIR=${join(caller, 'relative data')}`,
       '--env', `LEMMA_LEAN_PROJECT=${join(caller, 'relative lean')}`, applicationPath,
-    ]);
+    ];
+    assert.deepEqual(JSON.parse(await readFile(opened, 'utf8')), launchArguments);
+    assert.deepEqual(JSON.parse(await readFile(inspected, 'utf8')), { url: 'http://127.0.0.1:4317/api/health', mode: 'missing' });
+    await rm(opened);
+    const reused = await run('lemma', ['desktop'], caller, { ...launchEnvironment, LEMMA_TEST_HEALTH_MODE: 'matching' });
+    assert.equal(reused.code, 0, reused.stderr);
+    assert.deepEqual(JSON.parse(await readFile(opened, 'utf8')), launchArguments);
+    assert.deepEqual(JSON.parse(await readFile(inspected, 'utf8')), { url: 'http://127.0.0.1:4317/api/health', mode: 'matching' });
   }
   for (const option of ['--version', '-v', 'version']) {
     const result = await cli([option]);

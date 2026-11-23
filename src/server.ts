@@ -3,7 +3,7 @@ import { readFile, writeFile, mkdir, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { stripTypeScriptTypes } from 'node:module';
 import { generateLean, compileWorkspace, checkLean, inspectLeanEnvironment, type LeanEnvironment } from './lean.ts';
-import { initialWorkspace, parseWorkspace, parseAction, applyAction, type Workspace } from './model.ts';
+import { initialWorkspace, parseWorkspace, parseAction, parseCheckRequest, applyAction, RevisionConflict, type Workspace } from './model.ts';
 import { packageRoot as root, runtimeRoot, dataDirectory as data } from './runtime.ts';
 
 const port = Number(process.env.LEMMA_PORT ?? 4317);
@@ -134,7 +134,10 @@ async function body(request: IncomingMessage): Promise<unknown> {
 
 const server = createServer((request, response) => {
   void handle(request, response).catch((error: unknown) => {
-    if (!response.headersSent) sendJson(response, 400, { error: error instanceof Error ? error.message : 'Invalid request.' });
+    if (!response.headersSent) {
+      if (error instanceof RevisionConflict) sendJson(response, 409, { error: error.message, code: 'revision_conflict', expectedRevision: error.expectedRevision, currentRevision: error.currentRevision });
+      else sendJson(response, 400, { error: error instanceof Error ? error.message : 'Invalid request.' });
+    }
     else response.end();
   });
 });
@@ -180,13 +183,14 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     await job; return;
   }
   if (request.method === 'POST' && path === '/api/check') {
-    await body(request);
+    const check = parseCheckRequest(await body(request));
     await queue;
     if (closing) { sendJson(response, 503, { error: 'Workspace is shutting down.' }); return; }
+    if (check.ifRevision !== undefined && check.ifRevision !== workspace.revision) throw new RevisionConflict(check.ifRevision, workspace.revision);
     const revision = workspace.revision;
     await verify();
     if (closing) return;
-    if (workspace.revision !== revision) { sendJson(response, 409, { error: 'Workspace changed during verification. Check the current revision again.' }); return; }
+    if (workspace.revision !== revision) throw new RevisionConflict(revision, workspace.revision);
     sendJson(response, 200, snapshot()); return;
   }
   if (request.method === 'GET') {
