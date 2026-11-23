@@ -1,9 +1,10 @@
 import { parseWorkspace, type Workspace, type Block, type Action } from '../src/model.ts';
 import { acknowledgeDraft, draftValues, editDraft, hasFormalEdits, reconcileDrafts, type Draft, type DraftField, type RecoveredDraft } from './drafts.ts';
+import { parseJupyterState, parseJupyterEnvironment, type JupyterState, type JupyterRun, type JupyterOutput } from '../src/jupyter-protocol.ts';
 
 interface Proof { status: 'idle' | 'checking' | 'verified' | 'failed' | 'unavailable'; revision: number; diagnostics: string; durationMs: number; version: string | null }
 interface Conversion { id: string; status: 'generated' | 'attached' | 'unformalized'; reason: string }
-interface Snapshot { workspace: Workspace; proof: Proof; leanSource: string; conversions: Conversion[] }
+interface Snapshot { workspace: Workspace; proof: Proof; leanSource: string; conversions: Conversion[]; jupyter: JupyterState }
 let current: Snapshot | undefined;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 const drafts = new Map<string, Draft>();
@@ -13,12 +14,17 @@ const recoveries = new Map<string, RecoveredDraft>();
 const discarding = new Set<string>();
 const saveFailures = new Set<string>();
 const expanded = new Set<string>();
+const pythonExpanded = new Set<string>();
+const pythonCollapsed = new Set<string>();
+const outputVersions = new WeakMap<HTMLElement, string>();
 let titleDirty = false;
 let titleSaving: Promise<boolean> | undefined;
 let titleFailed = false;
 let activeBlock: string | undefined;
-let activeTab: 'notebook' | 'lean' = 'notebook';
+let activeTab: 'notebook' | 'jupyter' | 'lean' = 'notebook';
 let checkPending = false;
+let pythonPending = false;
+let environmentPending = false;
 const visibleBlocks = new Map<string, number>();
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 const observer = new IntersectionObserver(entries => {
@@ -69,13 +75,14 @@ function autosize(field: HTMLTextAreaElement): void {
   field.style.height = 'auto';
   field.style.height = `${field.scrollHeight + 2}px`;
 }
-function sizeEditors(): void { for (const field of document.querySelectorAll<HTMLTextAreaElement>('.project-title,.block-content,.lean-editor')) autosize(field); }
+function sizeEditors(): void { for (const field of document.querySelectorAll<HTMLTextAreaElement>('.project-title,.block-content,.lean-editor,.python-editor')) autosize(field); }
 const escape = (value: string): string => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 const kinds: Record<Block['kind'], { name: string; symbol: string; placeholder: string }> = {
   text: { name: 'Note', symbol: '¶', placeholder: 'Write something worth thinking about…' },
   definition: { name: 'Definition', symbol: '≔', placeholder: 'What do we mean, precisely?' },
   theorem: { name: 'Statement', symbol: '⊢', placeholder: 'State the claim you want to investigate…' },
   example: { name: 'Example', symbol: '∈', placeholder: 'Make it concrete…' },
+  python: { name: 'Python', symbol: 'Py', placeholder: 'What are we exploring with this calculation?' },
 };
 
 function notify(message: string, error = false): void {
@@ -101,7 +108,7 @@ function receive(value: unknown): void {
   if (proof.revision !== workspace.revision) throw new Error('Proof revision mismatch.');
   if (current && workspace.revision < current.workspace.revision) return;
   const previous = current;
-  current = { workspace, proof, leanSource: value.leanSource, conversions };
+  current = { workspace, proof, leanSource: value.leanSource, conversions, jupyter: parseJupyterState('jupyter' in value ? value.jupyter : { status: 'stopped', session: null, diagnostics: '', runningId: null, results: [] }) };
   const reconciled = reconcileDrafts(drafts, workspace.blocks, discarding);
   drafts.clear();
   for (const [id, draft] of reconciled.active) drafts.set(id, draft);
@@ -116,7 +123,7 @@ function receive(value: unknown): void {
       const old = previous.workspace.blocks.find(candidate => candidate.id === block.id);
       const container = blockElement(block.id); if (!container) continue;
       if (!old) spotlight(container, 'arriving');
-      else if (!drafts.has(block.id) && !saving.has(block.id) && !container.contains(document.activeElement) && (old.title !== block.title || old.content !== block.content || old.lean !== block.lean)) spotlight(container, 'updated');
+      else if (!drafts.has(block.id) && !saving.has(block.id) && !container.contains(document.activeElement) && (old.title !== block.title || old.content !== block.content || old.lean !== block.lean || old.python !== block.python)) spotlight(container, 'updated');
     }
   }
 }
@@ -130,7 +137,7 @@ async function requestAction(action: Action): Promise<void> {
     receive(await response.json());
   } catch (error) { notify(error instanceof Error ? error.message : 'Could not reach Lemma.', true); throw error; }
 }
-function switchTab(tab: 'notebook' | 'lean'): void {
+function switchTab(tab: 'notebook' | 'jupyter' | 'lean'): void {
   activeTab = tab; document.body.dataset.view = tab;
   for (const item of document.querySelectorAll<HTMLButtonElement>('[data-tab]')) {
     const active = item.dataset.tab === tab;
@@ -196,7 +203,7 @@ async function saveTitle(): Promise<boolean> {
 async function flushEdits(): Promise<void> {
   while (drafts.size || saving.size || titleDirty || titleSaving) {
     const results = await Promise.all([...new Set([...drafts.keys(), ...saving.keys()])].map(saveBlock).concat(saveTitle()));
-    if (results.some(success => !success)) throw new Error('Save your changes before checking in Lean.');
+    if (results.some(success => !success)) throw new Error('Save your changes before running the workspace.');
   }
 }
 function wireBlock(block: Block, container: HTMLElement): void {
@@ -205,7 +212,7 @@ function wireBlock(block: Block, container: HTMLElement): void {
   for (const field of container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input,textarea')) {
     field.addEventListener('input', () => {
       const saved = current?.workspace.blocks.find(candidate => candidate.id === block.id); if (!saved) return;
-      const key: DraftField = field.classList.contains('block-title') ? 'title' : field.classList.contains('block-content') ? 'content' : 'lean';
+      const key: DraftField = field.classList.contains('block-title') ? 'title' : field.classList.contains('block-content') ? 'content' : field.classList.contains('python-editor') ? 'python' : 'lean';
       drafts.set(block.id, editDraft(saved, drafts.get(block.id), key, field.value));
       saveFailures.delete(block.id); render(); updateSaveState();
       if (field instanceof HTMLTextAreaElement) autosize(field);
@@ -223,7 +230,7 @@ function wireBlock(block: Block, container: HTMLElement): void {
         await saving.get(block.id);
         discarding.add(block.id);
         await requestAction({ type: 'remove', id: block.id });
-        drafts.delete(block.id); saveFailures.delete(block.id); expanded.delete(block.id); render(); updateSaveState();
+        drafts.delete(block.id); saveFailures.delete(block.id); expanded.delete(block.id); pythonExpanded.delete(block.id); render(); updateSaveState();
       } catch { remove.disabled = false; }
       finally { discarding.delete(block.id); }
     })();
@@ -235,6 +242,25 @@ function wireBlock(block: Block, container: HTMLElement): void {
     const toggle = container.querySelector<HTMLButtonElement>('.block-lean');
     if (toggle) { toggle.setAttribute('aria-expanded', String(open)); toggle.textContent = open ? 'Hide source' : 'Lean source'; }
     requestAnimationFrame(() => { const field = container.querySelector<HTMLTextAreaElement>('.lean-editor'); if (field) { autosize(field); if (open) field.focus({ preventScroll: true }); } });
+  });
+  container.querySelector<HTMLButtonElement>('.block-python')?.addEventListener('click', () => {
+    const open = container.querySelector<HTMLElement>('.python-editor-wrap')?.hidden === false;
+    if (open) { pythonCollapsed.add(block.id); pythonExpanded.delete(block.id); }
+    else { pythonCollapsed.delete(block.id); pythonExpanded.add(block.id); }
+    render();
+    requestAnimationFrame(() => { const field = container.querySelector<HTMLTextAreaElement>('.python-editor'); if (field && pythonExpanded.has(block.id)) field.focus({ preventScroll: true }); });
+  });
+  container.querySelector<HTMLButtonElement>('.run-cell')?.addEventListener('click', () => runPython(block.id));
+  container.querySelector<HTMLTextAreaElement>('.python-editor')?.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && (event.shiftKey || event.metaKey || event.ctrlKey) && !event.isComposing) {
+      event.preventDefault(); event.stopPropagation(); runPython(block.id);
+    }
+    if (event.key === 'Tab' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault();
+      const field = event.currentTarget as HTMLTextAreaElement;
+      field.setRangeText('    ', field.selectionStart, field.selectionEnd, 'end');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    }
   });
 }
 function renderBlocks(workspace: Workspace): void {
@@ -250,7 +276,11 @@ function renderBlocks(workspace: Workspace): void {
       const article = document.createElement('article');
       article.className = 'block'; article.dataset.id = block.id; article.dataset.kind = block.kind;
       article.setAttribute('aria-label', `${kind.name}: ${block.title || 'Untitled'}`);
-      article.innerHTML = `<div class="block-top"><span class="block-type"><span class="symbol" aria-hidden="true">${kind.symbol}</span><span class="block-type-label">${kind.name}</span><span class="block-number">${String(index + 1).padStart(2, '0')}</span></span><button class="icon-button block-delete" aria-label="Remove ${escape(block.title || kind.name)}" title="Remove this thought">×</button></div><div class="block-body"><input class="block-title" aria-label="${escape(block.id)} title" maxlength="160" placeholder="Untitled ${kind.name.toLowerCase()}" value="${escape(draft.title)}"><textarea class="block-content" aria-label="${escape(block.id)} content" spellcheck="false" maxlength="40000" rows="2" placeholder="${kind.placeholder}">${escape(draft.content)}</textarea></div><div id="lean-editor-${escape(block.id)}" class="lean-editor-wrap" ${expanded.has(block.id) ? '' : 'hidden'}><p class="lean-editor-label">Optional Lean declarations · checked when you choose Check in Lean.</p><textarea class="lean-editor" spellcheck="false" maxlength="40000" rows="3" aria-label="${escape(block.id)} Lean source" placeholder="Lean declarations…">${escape(draft.lean)}</textarea></div><div class="block-footer"><span class="conversion-status" data-conversion="${escape(block.id)}">Open to interpretation</span><button class="block-lean" aria-expanded="${expanded.has(block.id)}" aria-controls="lean-editor-${escape(block.id)}">${expanded.has(block.id) ? 'Hide source' : 'Lean source'}</button></div>`;
+      article.innerHTML = `<div class="block-top"><span class="block-type"><span class="symbol" aria-hidden="true">${kind.symbol}</span><span class="block-type-label">${kind.name}</span><span class="block-number">${String(index + 1).padStart(2, '0')}</span></span><button class="icon-button block-delete" aria-label="Remove ${escape(block.title || kind.name)}" title="Remove this thought">×</button></div>
+        <div class="block-body"><input class="block-title" aria-label="${escape(block.id)} title" maxlength="160" placeholder="Untitled ${kind.name.toLowerCase()}" value="${escape(draft.title)}"><textarea class="block-content" aria-label="${escape(block.id)} content" spellcheck="false" maxlength="40000" rows="2" placeholder="${kind.placeholder}">${escape(draft.content)}</textarea></div>
+        <div id="python-editor-${escape(block.id)}" class="python-editor-wrap"><div class="python-cell-heading"><span class="python-cell-label">Python · shared Jupyter kernel</span><button class="button secondary run-cell" aria-label="Run ${escape(block.title || block.id)} Python cell">Run cell <span aria-hidden="true">↵</span></button></div><textarea class="python-editor" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="40000" rows="3" aria-label="${escape(block.id)} Python source" placeholder="# Explore a calculation, model, or plot…">${escape(draft.python)}</textarea><span class="python-shortcut">Shift+Enter to run · Tab to indent</span><div class="python-result" aria-live="polite"></div></div>
+        <div id="lean-editor-${escape(block.id)}" class="lean-editor-wrap" ${expanded.has(block.id) ? '' : 'hidden'}><p class="lean-editor-label">Lean declarations · checked when you choose Check in Lean.</p><textarea class="lean-editor" spellcheck="false" maxlength="40000" rows="3" aria-label="${escape(block.id)} Lean source" placeholder="Lean declarations…">${escape(draft.lean)}</textarea></div>
+        <div class="block-footer"><span class="conversion-status" data-conversion="${escape(block.id)}">Open to interpretation</span><div class="block-tools"><button class="block-python" aria-controls="python-editor-${escape(block.id)}">Python source</button><button class="block-lean" aria-expanded="${expanded.has(block.id)}" aria-controls="lean-editor-${escape(block.id)}">${expanded.has(block.id) ? 'Hide source' : 'Lean source'}</button></div></div>`;
       if (container) { observer.unobserve(container); container.replaceWith(article); }
       container = article; wireBlock(block, container);
     }
@@ -259,17 +289,25 @@ function renderBlocks(workspace: Workspace): void {
     const number = container.querySelector<HTMLElement>('.block-number'); if (number) number.textContent = String(index + 1).padStart(2, '0');
     container.setAttribute('aria-label', `${kinds[block.kind].name}: ${block.title || 'Untitled'}`);
     const view = draftValues(block, drafts.get(block.id));
-    for (const [selector, key] of [['.block-title', 'title'], ['.block-content', 'content'], ['.lean-editor', 'lean']] as const) {
+    for (const [selector, key] of [['.block-title', 'title'], ['.block-content', 'content'], ['.lean-editor', 'lean'], ['.python-editor', 'python']] as const) {
       const field = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector);
       if (field && field.value !== view[key]) field.value = view[key];
     }
+    const pythonOpen = block.kind === 'python' || (!pythonCollapsed.has(block.id) && (pythonExpanded.has(block.id) || Boolean(view.python.trim())));
+    const pythonWrap = container.querySelector<HTMLElement>('.python-editor-wrap'); if (pythonWrap) pythonWrap.hidden = !pythonOpen;
+    const pythonToggle = container.querySelector<HTMLButtonElement>('.block-python');
+    if (pythonToggle) { pythonToggle.hidden = block.kind === 'python'; pythonToggle.setAttribute('aria-expanded', String(pythonOpen)); pythonToggle.textContent = pythonOpen ? 'Hide Python' : 'Python source'; }
+    const runButton = container.querySelector<HTMLButtonElement>('.run-cell');
+    if (runButton) { runButton.disabled = pythonPending || current?.jupyter.status === 'busy' || !view.python.trim(); runButton.textContent = current?.jupyter.runningId === block.id ? 'Running…' : 'Run cell ↵'; }
+    const output = container.querySelector<HTMLElement>('.python-result');
+    if (output) renderPythonResult(output, block, current?.jupyter.results.find(result => result.id === block.id));
   }
   for (const conversion of current?.conversions ?? []) {
     const container = blockElement(conversion.id);
     const label = container?.querySelector<HTMLElement>('[data-conversion]');
     if (label) {
       label.className = `conversion-status ${conversion.status}`;
-      label.textContent = conversion.status === 'generated' ? '↳ Converted to Lean' : conversion.status === 'attached' ? 'Lean attached · ready to check' : 'Open to interpretation';
+      label.textContent = conversion.status === 'generated' ? '↳ Converted to Lean' : conversion.status === 'attached' ? 'Lean attached · ready to check' : (workspace.blocks.find(block => block.id === conversion.id)?.python?.trim() || workspace.blocks.find(block => block.id === conversion.id)?.kind === 'python') ? 'Python · ready to explore' : 'Open to interpretation';
       label.title = conversion.reason;
     }
     if (container) container.dataset.formal = String(conversion.status !== 'unformalized');
@@ -283,7 +321,7 @@ function renderRecoveries(): void {
     tray = document.createElement('section'); tray.id = 'draft-recoveries'; tray.className = 'lean-panel';
     tray.setAttribute('aria-label', 'Unsaved drafts removed elsewhere');
     const heading = document.createElement('div'); heading.className = 'block-top';
-    heading.textContent = 'Unsaved drafts · excluded from Lean checks'; tray.append(heading);
+    heading.textContent = 'Unsaved drafts · restore to run or check'; tray.append(heading);
     element('blocks', HTMLDivElement).after(tray);
   }
   tray.hidden = recoveries.size === 0;
@@ -292,13 +330,13 @@ function renderRecoveries(): void {
     let article = [...tray.querySelectorAll<HTMLElement>('[data-recovery-id]')].find(item => item.dataset.recoveryId === id);
     if (!article) {
       article = document.createElement('article'); article.className = 'block'; article.dataset.recoveryId = id;
-      article.innerHTML = '<div class="block-top"><strong>Removed elsewhere · unsaved draft</strong></div><div class="block-body"><input class="block-title" readonly aria-label="Recovered draft title"><textarea class="block-content" readonly rows="2" aria-label="Recovered draft text"></textarea><textarea class="lean-editor" readonly rows="3" aria-label="Recovered draft Lean source"></textarea></div><div class="block-footer"><span>Stored only in this window. Restore or discard when ready.</span><button class="button secondary recovery-restore">Restore as new block</button><button class="button secondary recovery-discard">Discard draft</button></div>';
+      article.innerHTML = '<div class="block-top"><strong>Removed elsewhere · unsaved draft</strong></div><div class="block-body"><input class="block-title" readonly aria-label="Recovered draft title"><textarea class="block-content" readonly rows="2" aria-label="Recovered draft text"></textarea><textarea class="lean-editor" readonly rows="3" aria-label="Recovered draft Lean source"></textarea><textarea class="python-editor" readonly rows="3" aria-label="Recovered draft Python source"></textarea></div><div class="block-footer"><span>Stored only in this window. Restore or discard when ready.</span><button class="button secondary recovery-restore">Restore as new block</button><button class="button secondary recovery-discard">Discard draft</button></div>';
       const restore = article.querySelector<HTMLButtonElement>('.recovery-restore');
       const discard = article.querySelector<HTMLButtonElement>('.recovery-discard');
       restore?.addEventListener('click', () => {
         const recovery = recoveries.get(id); if (!recovery || !restore) return;
         restore.disabled = true; if (discard) discard.disabled = true;
-        void requestAction({ type: 'add', kind: recovery.kind, title: recovery.title, content: recovery.content, lean: recovery.lean }).then(() => {
+        void requestAction({ type: 'add', kind: recovery.kind, title: recovery.title, content: recovery.content, lean: recovery.lean, python: recovery.python }).then(() => {
           if (recoveries.get(id) === recovery) recoveries.delete(id);
           render(); updateSaveState(); notify('Draft restored as a new block.');
         }).catch(() => {}).finally(() => { restore.disabled = false; if (discard) discard.disabled = false; });
@@ -307,10 +345,10 @@ function renderRecoveries(): void {
       tray.append(article);
     }
     article.setAttribute('aria-label', `Removed unsaved ${kinds[draft.kind].name.toLowerCase()}: ${draft.title || 'Untitled'}`);
-    for (const [selector, key] of [['.block-title', 'title'], ['.block-content', 'content'], ['.lean-editor', 'lean']] as const) {
+    for (const [selector, key] of [['.block-title', 'title'], ['.block-content', 'content'], ['.lean-editor', 'lean'], ['.python-editor', 'python']] as const) {
       const field = article.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector);
       if (field && field.value !== draft[key]) field.value = draft[key];
-      if (field && key === 'lean') field.hidden = !draft.lean;
+      if (field && (key === 'lean' || key === 'python')) field.hidden = !draft[key];
     }
   }
   requestAnimationFrame(sizeEditors);
@@ -340,6 +378,111 @@ function renderOutline(workspace: Workspace): void {
 function highlight(source: string): string {
   return source.split('\n').map(line => line.trimStart().startsWith('--') ? `<span class="code-comment">${escape(line)}</span>` : escape(line).replace(/\b(namespace|structure|where|abbrev|theorem|inductive|deriving|def|fun|match|with|if|then|else|end|exact|by|decide|omega|simp|import)\b/g, '<span class="code-keyword">$1</span>')).join('\n');
 }
+function outputText(value: string): string { return value.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, ''); }
+function appendOutput(parent: HTMLElement, output: JupyterOutput): void {
+  if (output.output_type === 'stream' || output.output_type === 'error') {
+    const pre = document.createElement('pre'); pre.className = `python-output${output.output_type === 'error' || output.name === 'stderr' ? ' python-error' : ''}`;
+    pre.textContent = outputText(output.output_type === 'stream' ? output.text : output.traceback.length ? output.traceback.join('\n') : `${output.ename}: ${output.evalue}`);
+    parent.append(pre); return;
+  }
+  const data = output.data;
+  const imageType = data['image/png'] ? 'image/png' : data['image/jpeg'] ? 'image/jpeg' : undefined;
+  if (imageType) {
+    const image = document.createElement('img'); image.className = 'python-image'; image.alt = 'Python cell output'; image.src = `data:${imageType};base64,${data[imageType]}`;
+    parent.append(image); return;
+  }
+  if (data['text/html']) {
+    const frame = document.createElement('iframe'); frame.className = 'python-html'; frame.title = 'Python cell HTML output'; frame.setAttribute('sandbox', ''); frame.referrerPolicy = 'no-referrer';
+    const richDocument = new DOMParser().parseFromString(data['text/html'], 'text/html');
+    for (const node of richDocument.querySelectorAll('script,iframe,object,embed,meta,base,link,form')) node.remove();
+    frame.srcdoc = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'"><style>body{margin:12px;color:#344238;background:#fffefa;font:13px/1.6 system-ui,sans-serif}table{border-collapse:collapse}td,th{padding:6px 10px;border:1px solid #dedfd5}img{max-width:100%}</style>${richDocument.head.innerHTML}</head><body>${richDocument.body.innerHTML}</body></html>`;
+    parent.append(frame); return;
+  }
+  const pre = document.createElement('pre'); pre.className = 'python-output'; pre.textContent = outputText(data['text/plain'] ?? data['text/latex'] ?? '[This output format is available in the CLI JSON result.]'); parent.append(pre);
+}
+function renderPythonResult(target: HTMLElement, block: Block, run?: JupyterRun): void {
+  const source = draftValues(block, drafts.get(block.id)).python;
+  const stale = Boolean(run && current && (run.source !== source || run.revision !== current.workspace.revision || run.session !== current.jupyter.session));
+  const version = JSON.stringify([run, stale]);
+  if (outputVersions.get(target) === version) return;
+  outputVersions.set(target, version); target.replaceChildren(); target.hidden = !run;
+  if (!run) return;
+  target.dataset.status = run.status; target.dataset.stale = String(stale);
+  const heading = document.createElement('div'); heading.className = 'python-result-heading';
+  const statuses: Record<JupyterRun['status'], string> = { running: 'Running…', ok: 'Completed', error: 'Python found an error', interrupted: 'Interrupted', unavailable: 'Python unavailable' };
+  heading.textContent = `In [${run.executionCount ?? (run.status === 'running' ? '*' : ' ')}] · ${statuses[run.status]}${stale ? ' · stale output; run again to refresh' : ''}${run.durationMs ? ` · ${Math.round(run.durationMs)} ms` : ''}`;
+  target.append(heading);
+  for (const output of run.outputs) appendOutput(target, output);
+  if (run.diagnostics) { const pre = document.createElement('pre'); pre.className = 'python-output python-error'; pre.textContent = outputText(run.diagnostics); target.append(pre); }
+  if (!run.outputs.length && !run.diagnostics && run.status === 'ok') { const note = document.createElement('p'); note.className = 'python-no-output'; note.textContent = 'Executed with no output.'; target.append(note); }
+}
+function openPythonCell(id: string): void {
+  switchTab('notebook'); pythonCollapsed.delete(id); pythonExpanded.add(id); render();
+  const container = blockElement(id); if (!container) return;
+  setActiveBlock(id); container.scrollIntoView({ behavior: reducedMotion.matches ? 'instant' : 'smooth', block: 'center' });
+  container.querySelector<HTMLTextAreaElement>('.python-editor')?.focus({ preventScroll: true });
+}
+function renderJupyter(): void {
+  if (!current) return;
+  const { workspace, jupyter } = current;
+  const busy = pythonPending || jupyter.status === 'busy';
+  const cells = workspace.blocks.filter(block => block.kind === 'python' || draftValues(block, drafts.get(block.id)).python.trim());
+  const stateLabels: Record<JupyterState['status'], string> = { stopped: 'Kernel starts when you run a cell.', idle: 'Shared Python kernel · ready', busy: `Running ${workspace.blocks.find(block => block.id === jupyter.runningId)?.title || jupyter.runningId || 'Python'}…`, unavailable: 'Python environment unavailable' };
+  text('jupyter-status', `${stateLabels[jupyter.status]}${jupyter.diagnostics ? ` · ${jupyter.diagnostics}` : ''}`);
+  element('jupyter-view', HTMLElement).setAttribute('aria-busy', String(busy));
+  element('jupyter-status', HTMLElement).dataset.state = jupyter.status;
+  button('run-python').disabled = busy || !cells.some(block => draftValues(block, drafts.get(block.id)).python.trim());
+  button('run-python').textContent = busy ? 'Running…' : 'Run all Python';
+  button('interrupt-python').disabled = jupyter.status !== 'busy';
+  button('restart-python').disabled = pythonPending && jupyter.status !== 'busy';
+  const parent = element('jupyter-cells', HTMLDivElement);
+  if (!cells.length) { parent.innerHTML = '<p class="jupyter-empty">Add a Python cell to explore a calculation, model, or plot.</p>'; return; }
+  parent.querySelector('.jupyter-empty')?.remove();
+  const ids = new Set(cells.map(block => block.id));
+  for (const cell of parent.querySelectorAll<HTMLElement>('[data-python-cell]')) if (!ids.has(cell.dataset.pythonCell ?? '')) cell.remove();
+  for (const [index, block] of cells.entries()) {
+    let cell = [...parent.querySelectorAll<HTMLElement>('[data-python-cell]')].find(item => item.dataset.pythonCell === block.id);
+    if (!cell) {
+      cell = document.createElement('article'); cell.className = 'jupyter-cell'; cell.dataset.pythonCell = block.id;
+      cell.innerHTML = '<div class="jupyter-cell-title"><strong></strong><button class="button secondary">Open cell</button></div><pre class="python-source-preview"></pre><div class="python-result"></div>';
+      cell.querySelector('button')?.addEventListener('click', () => openPythonCell(block.id));
+    }
+    const title = cell.querySelector('strong'); if (title) title.textContent = block.title || `Python cell ${index + 1}`;
+    const source = cell.querySelector('pre'); if (source) source.textContent = draftValues(block, drafts.get(block.id)).python || '# Open this cell to add Python source.';
+    const output = cell.querySelector<HTMLElement>('.python-result'); if (output) renderPythonResult(output, block, jupyter.results.find(run => run.id === block.id));
+    if (parent.children[index] !== cell) parent.insertBefore(cell, parent.children[index] ?? null);
+  }
+}
+async function pythonRequest(path: string, payload: unknown): Promise<void> {
+  const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(180_000) });
+  const body: unknown = await response.json();
+  if (!response.ok) throw new Error(typeof body === 'object' && body !== null && 'error' in body && typeof body.error === 'string' ? body.error : 'The Python request could not finish.');
+  receive(body);
+}
+function runPython(id?: string): void {
+  if (pythonPending || current?.jupyter.status === 'busy') return;
+  pythonPending = true; render();
+  void (async () => {
+    try { await flushEdits(); if (!current) throw new Error('The workspace is not connected.'); await pythonRequest('/api/jupyter/run', { ...(id ? { id } : {}), revision: current.workspace.revision }); }
+    catch (error) { notify(error instanceof Error ? error.message : 'Python execution failed.', true); }
+    finally { pythonPending = false; render(); }
+  })();
+}
+function controlPython(operation: 'interrupt' | 'restart'): void {
+  void pythonRequest(`/api/jupyter/${operation}`, {}).catch(error => notify(error instanceof Error ? error.message : `Could not ${operation} Python.`, true));
+}
+async function inspectPython(): Promise<void> {
+  if (environmentPending) return;
+  environmentPending = true; button('refresh-python').disabled = true;
+  try {
+    const response = await fetch('/api/jupyter/environment', { signal: AbortSignal.timeout(15_000) });
+    if (!response.ok) throw new Error('Could not inspect the Python environment.');
+    const environment = parseJupyterEnvironment(await response.json());
+    text('jupyter-environment-detail', `${environment.status === 'ready' ? 'Ready' : 'Unavailable'} · ${environment.python}${environment.version ? `\n${environment.version}` : ''}${environment.diagnostics.length ? `\n${environment.diagnostics.join('\n')}` : ''}`);
+    element('jupyter-environment', HTMLDetailsElement).open = environment.status !== 'ready';
+  } catch (error) { text('jupyter-environment-detail', error instanceof Error ? error.message : 'Could not inspect the Python environment.'); }
+  finally { environmentPending = false; button('refresh-python').disabled = false; }
+}
 function render(): void {
   if (!current) return;
   const { workspace, proof, conversions } = current;
@@ -352,6 +495,7 @@ function render(): void {
   renderBlocks(workspace);
   renderRecoveries();
   renderOutline(workspace);
+  renderJupyter();
   const count = conversions.filter(item => item.status !== 'unformalized').length;
   optionalText('thought-count', String(workspace.blocks.length)); optionalText('formal-count', String(count));
   optionalText('notebook-caption', workspace.blocks.length ? `${workspace.blocks.length} ${workspace.blocks.length === 1 ? 'thought' : 'thoughts'} in progress · every idea has room to grow.` : 'An open page. A little room for possibility.');
@@ -387,7 +531,7 @@ function openAdd(kind?: Block['kind']): void {
   element('add-dialog', HTMLDialogElement).showModal();
   requestAnimationFrame(() => element('new-title', HTMLInputElement).focus());
 }
-for (const item of document.querySelectorAll<HTMLButtonElement>('[data-tab]')) item.addEventListener('click', () => { const tab = item.dataset.tab; if (tab === 'notebook' || tab === 'lean') switchTab(tab); });
+for (const item of document.querySelectorAll<HTMLButtonElement>('[data-tab]')) item.addEventListener('click', () => { const tab = item.dataset.tab; if (tab === 'notebook' || tab === 'jupyter' || tab === 'lean') switchTab(tab); });
 for (const item of document.querySelectorAll<HTMLButtonElement>('[role=tab]')) item.addEventListener('keydown', event => {
   if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
   event.preventDefault();
@@ -398,20 +542,20 @@ for (const item of document.querySelectorAll<HTMLButtonElement>('[role=tab]')) i
 for (const id of ['add-block', 'first-thought', 'append-block']) button(id).addEventListener('click', () => openAdd());
 for (const starter of document.querySelectorAll<HTMLButtonElement>('[data-create-kind]')) starter.addEventListener('click', () => {
   const kind = starter.dataset.createKind;
-  if (kind === 'text' || kind === 'definition' || kind === 'theorem' || kind === 'example') openAdd(kind);
+  if (kind === 'text' || kind === 'definition' || kind === 'theorem' || kind === 'example' || kind === 'python') openAdd(kind);
 });
 button('close-add').addEventListener('click', () => element('add-dialog', HTMLDialogElement).close());
 element('add-form', HTMLFormElement).addEventListener('submit', event => {
   event.preventDefault();
   const chosen = element('add-form', HTMLFormElement).querySelector<HTMLInputElement>('input[name=kind]:checked')?.value;
-  if (chosen !== 'text' && chosen !== 'definition' && chosen !== 'theorem' && chosen !== 'example') return;
+  if (chosen !== 'text' && chosen !== 'definition' && chosen !== 'theorem' && chosen !== 'example' && chosen !== 'python') return;
   const submit = element('add-form', HTMLFormElement).querySelector<HTMLButtonElement>('[type=submit]');
   if (submit?.disabled) return;
   if (submit) submit.disabled = true;
   element('add-form', HTMLFormElement).setAttribute('aria-busy', 'true');
   void requestAction({ type: 'add', kind: chosen, title: element('new-title', HTMLInputElement).value }).then(() => {
     element('add-dialog', HTMLDialogElement).close(); switchTab('notebook');
-    const last = current?.workspace.blocks.at(-1); if (last) blockElement(last.id)?.querySelector<HTMLTextAreaElement>('.block-content')?.focus();
+    const last = current?.workspace.blocks.at(-1); if (last) blockElement(last.id)?.querySelector<HTMLTextAreaElement>(chosen === 'python' ? '.python-editor' : '.block-content')?.focus();
   }).catch(() => {}).finally(() => { if (submit) submit.disabled = false; element('add-form', HTMLFormElement).setAttribute('aria-busy', 'false'); });
 });
 for (const id of ['cli-help', 'mobile-cli']) button(id).addEventListener('click', () => element('cli-dialog', HTMLDialogElement).showModal());
@@ -446,6 +590,11 @@ function checkLean(): void {
   })();
 }
 button('check-lean').addEventListener('click', checkLean);
+button('add-python').addEventListener('click', () => openAdd('python'));
+button('run-python').addEventListener('click', () => runPython());
+button('interrupt-python').addEventListener('click', () => controlPython('interrupt'));
+button('restart-python').addEventListener('click', () => controlPython('restart'));
+button('refresh-python').addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); void inspectPython(); });
 window.addEventListener('keydown', event => {
   if (!event.metaKey && !event.ctrlKey) return;
   if (event.key.toLowerCase() === 'k') { event.preventDefault(); openAdd(); }
@@ -457,7 +606,7 @@ for (const dialog of document.querySelectorAll<HTMLDialogElement>('dialog')) dia
   if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) dialog.close();
 });
 window.addEventListener('resize', sizeEditors);
-switchTab('notebook'); saveState('saved');
+switchTab('notebook'); saveState('saved'); void inspectPython();
 const events = new EventSource('/api/events');
 events.onmessage = event => {
   try { receive(JSON.parse(event.data)); text('connection-text', 'Live · synced locally'); element('connection-dot', HTMLElement).classList.remove('offline'); }

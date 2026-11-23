@@ -206,6 +206,49 @@ body[data-empty="true"] .formal-count { visibility: hidden; }
 .lean-editor-label { margin: 6px 0 11px; color: #5b6553; font-size: 11px; line-height: 1.8; }
 .lean-editor { display: block; width: 100%; min-height: 130px; padding: 16px; border: 1px solid #d6decb; border-radius: 4px; background: #f9fbf4; color: #4f6641; font: 12px/1.85 var(--mono); resize: none; overflow: hidden; tab-size: 2; }
 .lean-editor:focus { border-color: #a5b694; }
+.python-icon { font: 600 14px/1.4 var(--mono); }
+.starter-options { flex-wrap: wrap; }
+.block[data-kind="python"] { border-top: 2px solid #967348; }
+.block[data-kind="python"] .block-type .symbol { color: #896640; font: 600 16px var(--mono); }
+.block[data-kind="python"] .block-content { min-height: 42px; }
+.block-python { flex-shrink: 0; padding: 5px 0 5px 8px; border: 0; background: transparent; color: #596450; font: 9px var(--mono); }
+.block-python:hover, .block-python[aria-expanded="true"] { color: #36592c; }
+.python-editor-wrap { padding: 0 26px 20px; }
+.python-cell-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
+.python-cell-label { color: #62654f; font: 10px/1.6 var(--mono); }
+.run-cell.button { min-height: 30px; padding: 6px 10px; font-size: 10px; }
+.python-editor { display: block; width: 100%; min-height: 128px; padding: 16px; border: 1px solid #ddd7c9; border-radius: 4px; background: #faf8f2; color: #354d44; font: 12px/1.85 var(--mono); resize: none; overflow: hidden; tab-size: 4; }
+.python-editor:focus { border-color: #aa987a; }
+.python-shortcut { display: block; margin: 7px 0 2px; color: #6b6d5c; font: 9px/1.6 var(--mono); }
+.python-result { margin-top: 14px; border: 1px solid #e0e3d7; border-radius: 4px; overflow: hidden; background: #fffefa; }
+.python-result-heading { padding: 8px 12px; border-bottom: 1px solid #e1e5d8; background: #eef2e7; color: #4d6545; font: 10px/1.7 var(--mono); overflow-wrap: anywhere; }
+.python-result[data-stale="true"] .python-result-heading { background: #f4efe2; color: #7c653f; }
+.python-result[data-status="error"] .python-result-heading, .python-result[data-status="unavailable"] .python-result-heading { background: #f8ece1; color: #895435; }
+.python-result[data-status="running"] .python-result-heading { background: #f1f1df; color: #6b692d; }
+.python-output { max-height: 400px; margin: 0; padding: 12px; overflow: auto; color: #344d42; font: 12px/1.8 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.python-output + .python-output { padding-top: 0; }
+.python-error { color: #8a5038; }
+.python-image { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+.python-html { display: block; width: 100%; min-height: 180px; max-height: 420px; border: 0; background: #fffefa; }
+.python-no-output { margin: 0; padding: 12px; color: #63715b; font: 11px/1.8 var(--mono); }
+.jupyter-panel .panel-heading { flex-wrap: wrap; }
+.jupyter-actions, .jupyter-runtime > div { display: flex; flex-wrap: wrap; gap: 8px; }
+.jupyter-actions .button { min-height: 38px; padding: 9px 12px; }
+.jupyter-runtime { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 15px; padding: 14px 28px; border-block: 1px solid #dce3d0; background: #eef2e7; color: #536644; }
+#jupyter-status { max-width: 100%; font: 11px/1.8 var(--mono); overflow-wrap: anywhere; }
+.jupyter-runtime .button { min-height: 30px; padding: 6px 10px; font-size: 10px; }
+#jupyter-environment { padding: 15px 28px; border-bottom: 1px solid #e3e7d9; color: #59674f; font-size: 11px; }
+#jupyter-environment summary { cursor: pointer; }
+#refresh-python { margin-left: 10px; padding: 3px 7px; border: 1px solid #d6dfcc; border-radius: 3px; background: #f8faf2; font-size: 10px; }
+#jupyter-environment pre { max-height: 220px; overflow: auto; font: 11px/1.8 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+#jupyter-environment p { margin-bottom: 0; font-size: 11px; line-height: 1.8; }
+.jupyter-empty { margin: 0; padding: 32px 28px; color: #5c6855; font-size: 13px; line-height: 1.8; }
+.jupyter-cell { padding: 22px 28px; border-bottom: 1px solid #e3e7d9; }
+.jupyter-cell:last-child { border-bottom: 0; }
+.jupyter-cell-title { display: flex; align-items: center; justify-content: space-between; gap: 15px; }
+.jupyter-cell-title strong { font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
+.jupyter-cell-title .button { min-height: 30px; padding: 6px 10px; font-size: 10px; }
+.python-source-preview { max-height: 300px; margin: 14px 0 0; padding: 15px; border: 1px solid #ddd7c9; border-radius: 4px; overflow: auto; background: #faf8f2; color: #354d44; font: 12px/1.85 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .block.is-arriving { animation: thought-arrive .65s var(--ease) both; }
 .block.is-updated { animation: thought-update 2.2s ease-out both; }
 .block.is-highlighted { animation: thought-highlight 2.2s ease-out both; }
@@ -362,10 +405,10 @@ dialog::backdrop { background: #253c2b40; backdrop-filter: blur(4px); }
   #add-block { min-height: 38px; gap: 7px; padding: 9px 12px; font-size: 10px; }
   #add-block .icon { width: 13px; height: 13px; }
   .action-caption { display: none; }
-  .tabbar { gap: 12px; }
-  .tabs { gap: 22px; }
+  .tabbar { gap: 0; flex-wrap: wrap; }
+  .tabs { gap: 22px; width: 100%; }
   .tab { gap: 6px; font-size: 13px; white-space: nowrap; }
-  .proof-summary { max-width: 150px; padding-bottom: 13px; font-size: 10px; gap: 5px; }
+  .proof-summary { max-width: 100%; padding-top: 8px; padding-bottom: 10px; font-size: 10px; gap: 5px; }
   .notebook-meta { min-height: 45px; font-size: 11px; gap: 10px; }
   .formal-count { font-size: 10px; }
   .empty-state { display: block; }
@@ -399,6 +442,14 @@ dialog::backdrop { background: #253c2b40; backdrop-filter: blur(4px); }
   .lean-editor-wrap { padding: 0 18px 16px; }
   .lean-editor-label { font-size: 11px; }
   .lean-editor { padding: 12px; font-size: 11px; }
+  .python-editor-wrap { padding: 0 18px 16px; }
+  .python-editor { padding: 12px; font-size: 11px; }
+  .python-cell-label { font-size: 9px; }
+  .block-tools { flex-wrap: wrap; justify-content: flex-end; }
+  .jupyter-runtime, #jupyter-environment, .jupyter-cell { padding-inline: 20px; }
+  .jupyter-actions { width: 100%; }
+  .jupyter-actions .button { flex: 1; font-size: 11px; }
+  .python-source-preview, .python-output { font-size: 11px; }
   .block-delete { opacity: .7; }
   .block-type { font-size: 10px; letter-spacing: 1.2px; }
   .block-number { font-size: 10px; }

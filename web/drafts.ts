@@ -1,14 +1,14 @@
 import type { Block } from '../src/model.ts';
 
-export type DraftValues = Pick<Block, 'title' | 'content' | 'lean'>;
+export type DraftValues = Pick<Block, 'title' | 'content' | 'lean'> & { python: string };
 export type DraftField = keyof DraftValues;
 export type DraftPatch = Partial<DraftValues>;
 export interface Draft { kind: Block['kind']; values: DraftValues; patch: DraftPatch }
 export interface RecoveredDraft extends DraftValues { id: string; kind: Block['kind'] }
-const fields: readonly DraftField[] = ['title', 'content', 'lean'];
+const fields: readonly DraftField[] = ['title', 'content', 'lean', 'python'];
 
 export function draftValues(block: Block, draft?: Draft): DraftValues {
-  return { title: block.title, content: block.content, lean: block.lean, ...draft?.patch };
+  return { title: block.title, content: block.content, lean: block.lean, python: block.python ?? '', ...draft?.patch };
 }
 
 export function editDraft(block: Block, previous: Draft | undefined, field: DraftField, value: string): Draft {

@@ -26,3 +26,9 @@
 
 - Exercise the affected behavior through its normal entry point. Check relevant failure and recovery paths, then run the repository's required checks. Preserve the strength of those checks when fixing a failure.
 - Report the result, verification performed, and any remaining gaps. Add standing guidance only when it changes future work, and keep specialist detail in the relevant documentation.
+
+## Shared mathematical workspace
+
+- Collaborate through the `lemma` CLI against the user's running app or service. Agents run outside Lemma; the app and CLI share source, results, and runtime state.
+- Python/Jupyter and Lean are both supported working media. Choose the one that fits the mathematical task. See `jupyter/README.md` for shared Python execution and `lean/README.md` for Lean.
+- Read `lemma status --json` before editing. Run Python with `lemma python <id> --json` or publish a file with `lemma run <file> --json`. Python variables belong to the shared kernel; coordinate interruption and restart, and check result revision and session before relying on outputs.

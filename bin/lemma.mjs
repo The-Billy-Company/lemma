@@ -15,10 +15,14 @@ const [command, ...args] = process.argv.slice(2);
 const entry = command === 'serve' ? 'src/server.js'
   : command === 'desktop' ? 'tools/desktop.mjs'
   : command === 'setup-lean' ? 'tools/lean-setup.mjs'
+  : command === 'setup-jupyter' ? 'tools/jupyter-setup.mjs'
   : 'src/cli.js';
-if (entry !== 'src/cli.js') process.argv = [process.execPath, fileURLToPath(new URL(entry, runtime)), ...args];
+const entryUrl = entry === 'tools/jupyter-setup.mjs' && !existsSync(new URL(entry, runtime))
+  ? new URL('../tools/jupyter-setup.mjs', import.meta.url)
+  : new URL(entry, runtime);
+if (entry !== 'src/cli.js') process.argv = [process.execPath, fileURLToPath(entryUrl), ...args];
 try {
-  await import(new URL(entry, runtime).href);
+  await import(entryUrl.href);
 } catch (error) {
   console.error(error instanceof Error ? error.message : 'Lemma failed.');
   process.exitCode = 1;

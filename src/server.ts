@@ -1,10 +1,13 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile, writeFile, mkdir, rename } from 'node:fs/promises';
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { stripTypeScriptTypes } from 'node:module';
 import { generateLean, compileWorkspace, checkLean, inspectLeanEnvironment, type LeanEnvironment } from './lean.ts';
 import { initialWorkspace, parseWorkspace, parseAction, parseCheckRequest, applyAction, RevisionConflict, type Workspace } from './model.ts';
 import { packageRoot as root, runtimeRoot, dataDirectory as data } from './runtime.ts';
+import { JupyterKernel, inspectJupyterEnvironment } from './jupyter.ts';
+import { emptyJupyterState, parseJupyterState, type JupyterState, type JupyterRun, type JupyterEnvironment } from './jupyter-protocol.ts';
 
 const port = Number(process.env.LEMMA_PORT ?? 4317);
 const desktopOwned = process.env.LEMMA_DESKTOP === '1';
@@ -46,6 +49,97 @@ let ready = false;
 let heartbeat: ReturnType<typeof setInterval> | undefined;
 const lifetime = new AbortController();
 let environmentRequest: Promise<LeanEnvironment> | undefined;
+let jupyterEnvironmentRequest: Promise<JupyterEnvironment> | undefined;
+const jupyterKernel = new JupyterKernel(data);
+let jupyter: JupyterState = emptyJupyterState();
+try {
+  jupyter = parseJupyterState(JSON.parse(await readFile(join(data, 'jupyter.json'), 'utf8')));
+  jupyter.status = 'stopped'; jupyter.session = null; jupyter.runningId = null;
+  jupyter.results = jupyter.results.filter(run => workspace.blocks.some(block => block.id === run.id));
+  for (const run of jupyter.results) if (run.status === 'running') { run.status = 'interrupted'; run.diagnostics = 'The service stopped before this execution finished.'; }
+} catch (error) {
+  if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) jupyter.diagnostics = `Saved Jupyter results could not be loaded: ${error instanceof Error ? error.message : 'Invalid results.'}`;
+}
+let runningJupyter: Promise<void> | undefined;
+let restartingJupyter: Promise<void> | undefined;
+let jupyterCancelled = false;
+let jupyterPersistence: Promise<void> = Promise.resolve();
+
+function jupyterEnvironment(): Promise<JupyterEnvironment> {
+  if (jupyterEnvironmentRequest) return jupyterEnvironmentRequest;
+  const request = inspectJupyterEnvironment(lifetime.signal);
+  jupyterEnvironmentRequest = request;
+  void request.finally(() => { if (jupyterEnvironmentRequest === request) jupyterEnvironmentRequest = undefined; }).catch(() => {});
+  return request;
+}
+
+function persistJupyter(): Promise<void> {
+  // Retain bounded recent results independently of source revisions and Lean checks.
+  for (const run of jupyter.results) {
+    if (JSON.stringify(jupyter.results).length <= 8_000_000) break;
+    if (!run.outputs.length) continue;
+    run.outputs = [];
+    run.diagnostics = 'Earlier outputs were cleared to keep saved results bounded. Run this cell again to reproduce them.';
+  }
+  const source = JSON.stringify(jupyter) + '\n';
+  const job = jupyterPersistence.then(async () => {
+    await writeFile(join(data, 'jupyter.json.tmp'), source);
+    await rename(join(data, 'jupyter.json.tmp'), join(data, 'jupyter.json'));
+  });
+  jupyterPersistence = job.catch(() => {});
+  return job;
+}
+
+async function executeJupyter(blocks: { id: string; source: string }[], revision: number): Promise<void> {
+  jupyterCancelled = false;
+  if (!jupyterKernel.alive) jupyter.session = null;
+  jupyter.status = 'busy'; jupyter.diagnostics = ''; jupyter.session ??= randomUUID();
+  const session = jupyter.session;
+  const ids = new Set(blocks.map(block => block.id));
+  jupyter.results = jupyter.results.filter(run => !ids.has(run.id));
+  broadcast();
+  try {
+    for (const block of blocks) {
+      if (closing || jupyterCancelled || workspace.revision !== revision) break;
+      const run: JupyterRun = { ...block, revision, session, status: 'running', outputs: [], executionCount: null, diagnostics: '', durationMs: 0 };
+      jupyter.runningId = block.id; jupyter.results.push(run); broadcast();
+      const result = await jupyterKernel.execute(block.source, (outputs, executionCount) => {
+        run.outputs = outputs; run.executionCount = executionCount;
+        if (!closing) broadcast();
+      }).catch((error: unknown) => ({ status: 'unavailable' as const, outputs: run.outputs, executionCount: run.executionCount, durationMs: 0, diagnostics: error instanceof Error ? error.message : 'Jupyter execution failed.' }));
+      Object.assign(run, result);
+      run.diagnostics = run.diagnostics.slice(0, 16_000);
+      if (!jupyterKernel.alive) { jupyter.session = null; jupyter.status = 'stopped'; }
+      if (result.status === 'unavailable') { jupyter.status = 'unavailable'; jupyter.session = null; jupyter.diagnostics = result.diagnostics; }
+      if (!closing) broadcast();
+      if (result.status !== 'ok') break;
+    }
+  } finally {
+    jupyter.runningId = null;
+    if (jupyter.status === 'busy') jupyter.status = 'idle';
+    try { await persistJupyter(); }
+    catch (error) { jupyter.diagnostics = `Could not save Jupyter outputs: ${error instanceof Error ? error.message : 'Persistence failed.'}`; throw error; }
+    finally { if (!closing) broadcast(); }
+  }
+}
+
+function interruptJupyter(): void { jupyterCancelled = true; jupyterKernel.interrupt(); }
+function restartJupyter(): Promise<void> {
+  if (restartingJupyter) return restartingJupyter;
+  interruptJupyter();
+  const operation = (async () => {
+    try { await jupyterKernel.restart(); }
+    finally {
+      await runningJupyter?.catch(() => {});
+      jupyter.status = 'stopped'; jupyter.session = null; jupyter.runningId = null; jupyter.diagnostics = '';
+      try { await persistJupyter(); }
+      finally { if (!closing) broadcast(); }
+    }
+  })();
+  restartingJupyter = operation;
+  void operation.finally(() => { if (restartingJupyter === operation) restartingJupyter = undefined; }).catch(() => {});
+  return operation;
+}
 
 function environment(): Promise<LeanEnvironment> {
   if (environmentRequest) return environmentRequest;
@@ -57,13 +151,14 @@ function environment(): Promise<LeanEnvironment> {
 
 function snapshot() {
   const compiled = compileWorkspace(workspace);
-  return { workspace, proof, leanSource: compiled.source, conversions: compiled.blocks };
+  return { workspace, proof, leanSource: compiled.source, conversions: compiled.blocks, jupyter };
 }
 
 function broadcast(): void {
   const payload = `data: ${JSON.stringify(snapshot())}\n\n`;
+  const backlogLimit = Math.max(1_048_576, Buffer.byteLength(payload) * 2);
   for (const client of clients) {
-    if (client.writableLength > 1_048_576 || client.destroyed) { client.destroy(); clients.delete(client); }
+    if (client.writableLength > backlogLimit || client.destroyed) { client.destroy(); clients.delete(client); }
     else client.write(payload);
   }
 }
@@ -155,6 +250,8 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   }
   if (request.method === 'GET' && path === '/api/state') { sendJson(response, 200, snapshot()); return; }
   if (request.method === 'GET' && path === '/api/lean/environment') { sendJson(response, 200, await environment()); return; }
+  if (request.method === 'GET' && path === '/api/jupyter/environment') { sendJson(response, 200, await jupyterEnvironment()); return; }
+  if (request.method === 'GET' && path === '/api/jupyter') { sendJson(response, 200, jupyter); return; }
   if (request.method === 'GET' && path === '/api/lean') {
     response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Disposition': 'attachment; filename="Workspace.lean"' });
     response.end(generateLean(workspace)); return;
@@ -172,15 +269,56 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     const job = queue.then(async () => {
       if (closing) { sendJson(response, 503, { error: 'Workspace is shutting down.' }); return; }
       const candidate = applyAction(workspace, action);
+      const resets = action.type === 'reset' || (action.type === 'batch' && action.actions.some(item => item.type === 'reset'));
       await persist(candidate);
       workspace = candidate;
+      const count = jupyter.results.length;
+      jupyter.results = resets ? [] : jupyter.results.filter(run => workspace.blocks.some(block => block.id === run.id));
       scheduleCheck();
+      // Kernel cleanup follows the durable source commit. A rejected transaction
+      // must preserve the current session, and a saved edit stays successful if
+      // cleanup cannot persist its independent execution state.
+      if (resets) {
+        try { await restartJupyter(); }
+        catch (error) { jupyter.diagnostics = `Workspace saved, but Jupyter could not restart: ${error instanceof Error ? error.message : 'Restart failed.'}`; }
+      }
+      if (count !== jupyter.results.length) {
+        try { await persistJupyter(); }
+        catch (error) { jupyter.diagnostics = `Could not save Jupyter outputs: ${error instanceof Error ? error.message : 'Persistence failed.'}`; }
+      }
       if (closing) return;
       broadcast();
       sendJson(response, 200, snapshot());
     });
     queue = job.catch(() => {});
     await job; return;
+  }
+  if (request.method === 'POST' && path.startsWith('/api/jupyter/')) {
+    const value = await body(request);
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('Jupyter request must be an object.');
+    const input = value as Record<string, unknown>;
+    if (path === '/api/jupyter/interrupt' || path === '/api/jupyter/restart') {
+      if (Object.keys(input).length) throw new Error('This Jupyter command takes an empty object.');
+      if (path.endsWith('/restart')) await restartJupyter(); else interruptJupyter();
+      sendJson(response, 200, snapshot()); return;
+    }
+    if (path === '/api/jupyter/run') {
+      if (Object.keys(input).some(key => !['id', 'revision'].includes(key))) throw new Error('Unknown Jupyter run field.');
+      if (typeof input.revision !== 'number' || !Number.isSafeInteger(input.revision) || input.revision < 0) throw new Error('Jupyter run requires the saved workspace revision.');
+      if (input.id !== undefined && (typeof input.id !== 'string' || !/^[a-z][a-z0-9-]*$/.test(input.id))) throw new Error('Invalid Python block id.');
+      await queue;
+      if (closing) { sendJson(response, 503, { error: 'Workspace is shutting down.' }); return; }
+      if (runningJupyter || restartingJupyter) { sendJson(response, 409, { error: 'Jupyter is busy. Interrupt the current run or wait for it to finish.' }); return; }
+      if (input.revision !== workspace.revision) { sendJson(response, 409, { error: 'Workspace changed before execution. Read the current revision and run again.' }); return; }
+      const selected = input.id === undefined ? workspace.blocks.filter(block => block.python?.trim()) : workspace.blocks.filter(block => block.id === input.id);
+      if (!selected.length || selected.some(block => !block.python?.trim())) throw new Error('Select an existing block with Python source.');
+      const operation = executeJupyter(selected.map(block => ({ id: block.id, source: block.python ?? '' })), workspace.revision);
+      runningJupyter = operation;
+      try { await operation; }
+      finally { if (runningJupyter === operation) runningJupyter = undefined; }
+      if (!closing) sendJson(response, 200, snapshot());
+      return;
+    }
   }
   if (request.method === 'POST' && path === '/api/check') {
     const check = parseCheckRequest(await body(request));
@@ -195,7 +333,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   }
   if (request.method === 'GET') {
     const extension = import.meta.url.endsWith('.ts') ? 'ts' : 'js';
-    const assets: Record<string, [string, string]> = { '/': ['web/index.html', 'text/html'], '/style.css': ['web/style.css', 'text/css'], '/app.js': [`web/app.${extension}`, 'text/javascript'], '/drafts.ts': [`web/drafts.${extension}`, 'text/javascript'], '/drafts.js': [`web/drafts.${extension}`, 'text/javascript'], '/src/model.ts': [`src/model.${extension}`, 'text/javascript'], '/src/model.js': [`src/model.${extension}`, 'text/javascript'] };
+    const assets: Record<string, [string, string]> = { '/': ['web/index.html', 'text/html'], '/style.css': ['web/style.css', 'text/css'], '/app.js': [`web/app.${extension}`, 'text/javascript'], '/drafts.ts': [`web/drafts.${extension}`, 'text/javascript'], '/drafts.js': [`web/drafts.${extension}`, 'text/javascript'], '/src/model.ts': [`src/model.${extension}`, 'text/javascript'], '/src/model.js': [`src/model.${extension}`, 'text/javascript'], '/src/jupyter-protocol.ts': [`src/jupyter-protocol.${extension}`, 'text/javascript'], '/src/jupyter-protocol.js': [`src/jupyter-protocol.${extension}`, 'text/javascript'] };
     const asset = assets[path];
     if (asset) {
       const source = await readFile(join(runtimeRoot, asset[0]), 'utf8');
@@ -217,6 +355,8 @@ function shutdown(): void {
   if (pendingCheck) clearTimeout(pendingCheck);
   pendingCheck = undefined;
   runningCheck?.controller.abort();
+  interruptJupyter();
+  void jupyterKernel.close().catch(error => { console.error('Jupyter shutdown:', error); });
   if (desktopOwned) process.stdin.destroy();
   for (const client of clients) client.end();
   server.close();

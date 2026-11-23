@@ -14,6 +14,9 @@ try {
   if (result.error) throw result.error;
   if (result.status !== 0) process.exitCode = result.status ?? 1;
   else {
+    await copyFile(join(root, 'src/jupyter-kernel.py'), join(output, 'src/jupyter-kernel.py'));
+    await mkdir(join(output, 'jupyter'), { recursive: true });
+    await copyFile(join(root, 'jupyter/requirements.txt'), join(output, 'jupyter/requirements.txt'));
     await mkdir(join(output, 'web'), { recursive: true });
     for (const file of ['index.html', 'style.css']) await copyFile(join(root, 'web', file), join(output, 'web', file));
     let backedUp = false;

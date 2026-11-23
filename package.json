@@ -22,7 +22,9 @@
     "lean/lake-manifest.json",
     "lean/Lemma.lean",
     "lean/Checks/",
-    "lean/README.md"
+    "lean/README.md",
+    "jupyter/requirements.txt",
+    "jupyter/README.md"
   ],
   "scripts": {
     "postinstall": "node tools/postinstall.mjs",

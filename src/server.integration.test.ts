@@ -140,7 +140,10 @@ test('desktop service closes its listener and running checker when its owner pip
   const checking = fetch(`${url}/api/check`, { method: 'POST', headers, body: '{}', signal: AbortSignal.timeout(5000) }).catch(() => undefined);
   let checkerPid: number;
   while (true) {
-    try { checkerPid = Number(await readFile(checkerPidFile, 'utf8')); break; } catch { /* Wait for this service's checker. */ }
+    try {
+      checkerPid = Number(await readFile(checkerPidFile, 'utf8'));
+      if (Number.isSafeInteger(checkerPid) && checkerPid > 0) break;
+    } catch { /* Wait for this service's checker. */ }
     assert.ok(performance.now() < until, `Checker did not start: ${output}`);
     await delay(20);
   }

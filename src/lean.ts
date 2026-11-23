@@ -236,6 +236,7 @@ function safeComment(value: string): string {
 }
 
 function convertBlock(block: Block): BlockConversion {
+  if (block.kind === 'python' && !block.lean.trim()) return { id: block.id, status: 'unformalized', reason: 'Python cell runs in the shared Jupyter kernel.', source: '' };
   if (block.lean.trim()) return { id: block.id, status: 'attached', reason: 'Authored Lean source. Checked only when you explicitly run Check Lean.', source: block.lean.trim() };
   if (block.kind !== 'theorem' && block.kind !== 'example') return { id: block.id, status: 'unformalized', reason: block.kind === 'text' ? 'Text remains part of your project without being treated as a formal claim.' : 'Attach Lean source to formalize this definition.', source: '' };
   try {
@@ -302,7 +303,7 @@ export function compileWorkspace(workspace: Workspace): Compilation {
     return `-- ${safeComment(title || block.id)}\n${body}`;
   });
   const source = [`-- Generated from Lemma revision ${workspace.revision}.`, ...(moduleMode ? ['module'] : []), ...imports, '', 'namespace Lemma', '', ...declarations.map(declaration => `${declaration}\n`), 'end Lemma', ''].join('\n');
-  const autoCheck = blocks.some(block => block.status === 'generated') && !blocks.some(block => block.status === 'attached') && workspace.blocks.every(block => block.kind === 'text' || blocks.find(conversion => conversion.id === block.id)?.status === 'generated');
+  const autoCheck = blocks.some(block => block.status === 'generated') && !blocks.some(block => block.status === 'attached') && workspace.blocks.every(block => block.kind === 'text' || block.kind === 'python' || blocks.find(conversion => conversion.id === block.id)?.status === 'generated');
   return { source, blocks, autoCheck };
 }
 

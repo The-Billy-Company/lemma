@@ -112,7 +112,7 @@ test('packed CLI installs globally and works outside the checkout without develo
     assert.deepEqual(JSON.parse(await readFile(join(resources, 'runtime.json'), 'utf8')), {
       workspaceRoot: 'app', nodePath: process.execPath, dataDirectory: userData, leanProjectRoot: join(userData, 'lean'),
     });
-    for (const file of ['package.json', 'dist/src/server.js', 'dist/src/model.js', 'dist/web/index.html', 'dist/web/style.css', 'dist/web/app.js', 'lean/lean-toolchain', 'lean/lakefile.toml', 'lean/lake-manifest.json']) {
+    for (const file of ['package.json', 'dist/src/server.js', 'dist/src/model.js', 'dist/src/jupyter.js', 'dist/src/jupyter-protocol.js', 'dist/src/jupyter-kernel.py', 'dist/tools/jupyter-setup.mjs', 'dist/jupyter/requirements.txt', 'dist/web/index.html', 'dist/web/style.css', 'dist/web/app.js', 'lean/lean-toolchain', 'lean/lakefile.toml', 'lean/lake-manifest.json']) {
       assert.ok((await lstat(join(app, file))).isFile(), `The installed app needs its own runtime asset ${file}.`);
     }
     for (const omitted of ['src', 'node_modules', 'lean/.lake', 'lean/.cache']) {
@@ -193,6 +193,10 @@ globalThis.fetch = async input => {
   const setupHelp = await cli(['setup-lean', '--help']);
   assert.equal(setupHelp.code, 0, setupHelp.stderr);
   assert.match(setupHelp.stdout, /Usage: lemma setup-lean/);
+  const jupyterHelp = await cli(['setup-jupyter', '--help']);
+  assert.equal(jupyterHelp.code, 0, jupyterHelp.stderr);
+  assert.match(jupyterHelp.stdout, /Usage: lemma setup-jupyter/);
+  await assert.rejects(lstat(join(userData, 'jupyter', '.venv')), { code: 'ENOENT' });
   const prepared = await cli(['desktop', '--prepare']);
   assert.equal(prepared.code, 0, prepared.stderr);
   const nativeRoot = join(userData, 'desktop', 'src-tauri');

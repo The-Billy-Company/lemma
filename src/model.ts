@@ -1,11 +1,11 @@
 export type Actor = 'user' | 'cli' | 'system';
-export type BlockKind = 'text' | 'definition' | 'theorem' | 'example';
-export interface Block { id: string; kind: BlockKind; title: string; content: string; lean: string }
+export type BlockKind = 'text' | 'definition' | 'theorem' | 'example' | 'python';
+export interface Block { id: string; kind: BlockKind; title: string; content: string; lean: string; python?: string }
 export interface WorkspaceEvent { id: string; revision: number; at: string; actor: Actor; message: string }
 export interface Workspace { revision: number; title: string; blocks: Block[]; events: WorkspaceEvent[] }
 export type BlockPatch = Partial<Omit<Block, 'id'>>;
 type ActionBody =
-  | { type: 'add'; kind: BlockKind; title?: string; content?: string; lean?: string }
+  | { type: 'add'; kind: BlockKind; title?: string; content?: string; lean?: string; python?: string }
   | { type: 'update'; id: string; patch: BlockPatch }
   | { type: 'remove'; id: string }
   | { type: 'move'; id: string; beforeId: string | null }
@@ -25,7 +25,7 @@ export class RevisionConflict extends Error {
     this.currentRevision = currentRevision;
   }
 }
-const BLOCK_KINDS: readonly BlockKind[] = ['text', 'definition', 'theorem', 'example'];
+const BLOCK_KINDS: readonly BlockKind[] = ['text', 'definition', 'theorem', 'example', 'python'];
 
 function record(value: unknown, label: string): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error(`${label} must be an object.`);
@@ -54,8 +54,8 @@ function keys(value: Record<string, unknown>, allowed: readonly string[], label:
 }
 function parseBlock(value: unknown): Block {
   const block = record(value, 'Block');
-  keys(block, ['id', 'kind', 'title', 'content', 'lean'], 'block');
-  return { id: identifier(block.id, 'Block id'), kind: choice(block.kind, BLOCK_KINDS, 'Block kind'), title: text(block.title, 'Block title', 160, true), content: text(block.content, 'Block content', 40_000, true), lean: text(block.lean, 'Lean source', 40_000, true) };
+  keys(block, ['id', 'kind', 'title', 'content', 'lean', 'python'], 'block');
+  return { id: identifier(block.id, 'Block id'), kind: choice(block.kind, BLOCK_KINDS, 'Block kind'), title: text(block.title, 'Block title', 160, true), content: text(block.content, 'Block content', 40_000, true), lean: text(block.lean, 'Lean source', 40_000, true), python: block.python === undefined ? '' : text(block.python, 'Python source', 40_000, true) };
 }
 export function parseWorkspace(value: unknown): Workspace {
   const input = record(value, 'Workspace');
@@ -75,13 +75,14 @@ export function parseWorkspace(value: unknown): Workspace {
 }
 function parsePatch(value: unknown): BlockPatch {
   const patch = record(value, 'Patch');
-  keys(patch, ['kind', 'title', 'content', 'lean'], 'patch');
+  keys(patch, ['kind', 'title', 'content', 'lean', 'python'], 'patch');
   if (!Object.keys(patch).length) throw new Error('Patch must contain at least one field.');
   const result: BlockPatch = {};
   if ('kind' in patch) result.kind = choice(patch.kind, BLOCK_KINDS, 'Kind');
   if ('title' in patch) result.title = text(patch.title, 'Title', 160, true);
   if ('content' in patch) result.content = text(patch.content, 'Content', 40_000, true);
   if ('lean' in patch) result.lean = text(patch.lean, 'Lean source', 40_000, true);
+  if ('python' in patch) result.python = text(patch.python, 'Python source', 40_000, true);
   return result;
 }
 export function parseAction(value: unknown): Action {
@@ -92,11 +93,12 @@ export function parseAction(value: unknown): Action {
   const allowed = (fields: string[]): void => keys(input, ['type', 'actor', 'ifRevision', ...fields], 'action');
   switch (input.type) {
     case 'add': {
-      allowed(['kind', 'title', 'content', 'lean']);
+      allowed(['kind', 'title', 'content', 'lean', 'python']);
       const result: Extract<Action, { type: 'add' }> = { type: 'add', kind: choice(input.kind, BLOCK_KINDS, 'Kind'), ...metadata };
       if ('title' in input) result.title = text(input.title, 'Title', 160, true);
       if ('content' in input) result.content = text(input.content, 'Content', 40_000, true);
       if ('lean' in input) result.lean = text(input.lean, 'Lean source', 40_000, true);
+      if ('python' in input) result.python = text(input.python, 'Python source', 40_000, true);
       return result;
     }
     case 'update': allowed(['id', 'patch']); return { type: 'update', id: identifier(input.id, 'Block id'), patch: parsePatch(input.patch), ...metadata };
@@ -151,7 +153,7 @@ export function applyAction(workspace: Workspace, rawAction: Action, actor?: Act
       let id = base;
       let suffix = 2;
       while (next.blocks.some((block) => block.id === id)) id = `${base}-${suffix++}`;
-      const block: Block = { id, kind: action.kind, title: action.title ?? '', content: action.content ?? '', lean: action.lean ?? '' };
+      const block: Block = { id, kind: action.kind, title: action.title ?? '', content: action.content ?? '', lean: action.lean ?? '', python: action.python ?? '' };
       next.blocks.push(block);
       message = `Added ${block.title || block.kind}.`;
       break;

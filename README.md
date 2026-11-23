@@ -1,6 +1,6 @@
 # Lemma
 
-A local Tauri workspace for working through mathematics together. Start with a blank page. Add text, definitions, theorems, and examples in the app or through the CLI. Both views update together.
+A local Tauri workspace for working through mathematics together with prose, Jupyter/Python, and Lean. Start with a blank page. Add notes, definitions, theorems, examples, and Python cells in the app or through the CLI. Both views share source, execution results, and a live Jupyter kernel.
 
 ## Install
 
@@ -21,7 +21,7 @@ lemma desktop
 
 `lemma -v` and `lemma version` also print the installed version. Open the app with `lemma desktop`, Finder, or Spotlight. Opening the installed app does not run Cargo. The package includes compiled JavaScript and its web assets; the CLI has no runtime npm dependencies. `LEMMA_APPLICATIONS_DIR` selects another application directory.
 
-The native window owns its local service. Quitting the app stops that owned service and any running Lean check. The CLI uses the same workspace:
+The native window owns its local service. Quitting the app stops that owned service, its Jupyter kernel, and any running Lean check. The CLI uses the same workspace:
 
 ```sh
 lemma status
@@ -29,13 +29,16 @@ lemma title 'A mathematical question'
 lemma add text --content 'What should we investigate?'
 lemma add theorem 'A claim' --content-file claim.txt --lean-file claim.lean
 lemma set a-claim --content 'A revised statement.'
+lemma setup-jupyter
+lemma run exploration.py --title 'An experiment'
+lemma python --all --json
 lemma doctor
 lemma compile claim.lean --title 'A formal argument'
 lemma lean --check
 lemma lean --out Workspace.lean
 ```
 
-Run `lemma --help` for all commands. File arguments resolve from your current directory. Blocks retain their order so formal declarations can depend on earlier ones. The app starts with no preset mathematical topic.
+Run `lemma --help` for all commands. File arguments resolve from your current directory. Blocks retain their order so Python cells and formal declarations can depend on earlier ones. The app starts with no preset mathematical topic.
 
 New installations store notebooks outside the package: `~/Library/Application Support/Lemma` on macOS, `$XDG_DATA_HOME/lemma` (or `~/.local/share/lemma`) on Linux, and `%LOCALAPPDATA%\Lemma` on Windows. `LEMMA_DATA_DIR` selects another workspace directory. An existing checkout's `data/workspace.json` remains in use when running that checkout or linking it for development.
 
@@ -104,7 +107,28 @@ The installed app carries its own compiled runtime and assets, so removing or mo
 
 The service and CLI use Node's built-in APIs. Lean checks require an existing matching Lean 4 and Lake installation. Run `lemma setup-lean` to prepare the pinned libraries; `LEMMA_LEAN`, `LEMMA_LAKE`, and `LEMMA_LEAN_PROJECT` select existing executables and a project directory. See [Lean setup](lean/README.md).
 
-## Formal work
+## Jupyter/Python work
+
+Python computations are a first-class part of the shared notebook, alongside Lean arguments. The app's Python cells and the CLI use one real Jupyter kernel: variables defined by either collaborator are available to the other, and outputs appear in both views. Agents collaborate through the CLI as external clients; Lemma does not host an embedded agent.
+
+Run `lemma setup-jupyter` once with Python 3.9 or newer available. This creates a dedicated environment with Jupyter, SymPy, and Matplotlib. Then use **Add Python cell** in the app's Jupyter tab, or publish and execute a file:
+
+```sh
+lemma run exploration.py --title 'An experiment'
+lemma add python 'Parameters' --python 'n = 12'
+lemma set parameters --python-file parameters.py
+lemma python parameters
+lemma python --all --json
+lemma doctor --jupyter --json
+lemma python --interrupt
+lemma python --restart
+```
+
+Use a cell's **Run cell** button or Shift+Enter to execute its saved source. **Run all Python** executes Python cells in notebook order and stops at the first failure. Individual runs use the current shared variables. Code runs only when requested. A failed run retains its source and error output for further work. Text, figures, and rich display results are shared; JSON output includes structured results for agents.
+
+Execution results record the source, workspace revision, and kernel session that produced them. Edited source and results from an earlier session are marked as out of date. Restarting the kernel clears its variables; use Run all to rebuild them. Closing the service also ends the kernel. See [Jupyter setup and agent workflow](jupyter/README.md) for environment selection and lifecycle details.
+
+## Lean work
 
 Each mathematical block can contain editable Lean source. Ordered formal blocks export into one file. The checker reports actual Lean diagnostics and ties results to the current revision. Exporting source alone is not proof. Prose and formal statements remain separate so we can refine their correspondence as we work.
 

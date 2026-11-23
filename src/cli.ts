@@ -2,6 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
 import { parseAction, parseWorkspace, type Action, type BlockKind, type BlockPatch, type Workspace } from './model.ts';
 import type { LeanEnvironment } from './lean.ts';
+import { parseJupyterState, parseJupyterEnvironment, type JupyterRun } from './jupyter-protocol.ts';
 import { packageRoot } from './runtime.ts';
 
 const { version } = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8')) as { version: string };
@@ -22,14 +23,19 @@ Usage: lemma <command>
   title <text>                        Rename the workspace
   batch <file|-> [options]             Apply a JSON array of actions atomically
   compile <file> [--title <text>]      Add Lean source and check the workspace
-  doctor [--json]                     Inspect Lean and library readiness
+  run <file> [--title <text>] [--json] Add Python source and run it in Jupyter
+  python [id] [--all] [--json]         Run a shared Python cell, or all in order
+  python --interrupt | --restart      Control the shared Jupyter kernel
+  doctor [--jupyter] [--json]          Inspect Lean or Jupyter readiness
   setup-lean                          Prepare the pinned Lean libraries
+  setup-jupyter                       Prepare Python and Jupyter libraries
   lean [--check] [--out <path>]        Export Lean; optionally check it
   reset                               Clear the workspace
 
-Kinds: text, definition, theorem, example
+Kinds: text, definition, theorem, example, python
 Options: --content <text> | --content-file <path>
          --lean <source> | --lean-file <path>
+         --python <source> | --python-file <path>
 Set also accepts --title <text> and --kind <kind>.
 Use - as a file path to read stdin (one source per command).
 Mutations accept --json and --if-revision <number>.
@@ -59,7 +65,7 @@ function argumentsFor(args: string[], permitted: readonly string[], flags: reado
     if (value === undefined || value.startsWith('--')) throw new Error(`${arg} needs a value.`);
     result.options.set(key, value);
   }
-  if (['content-file', 'lean-file'].filter((key) => result.options.get(key) === '-').length > 1) throw new Error('Stdin can supply only one source per command.');
+  if (['content-file', 'lean-file', 'python-file'].filter((key) => result.options.get(key) === '-').length > 1) throw new Error('Stdin can supply only one source per command.');
   return result;
 }
 function requireCount(args: Arguments, minimum: number, maximum = minimum): void {
@@ -71,8 +77,8 @@ function positional(args: Arguments, index: number): string {
   return value;
 }
 function kind(value: string): BlockKind {
-  if (value === 'text' || value === 'definition' || value === 'theorem' || value === 'example') return value;
-  throw new Error('Kind must be text, definition, theorem, or example.');
+  if (value === 'text' || value === 'definition' || value === 'theorem' || value === 'example' || value === 'python') return value;
+  throw new Error('Kind must be text, definition, theorem, example, or python.');
 }
 function baseUrl(): string {
   const url = new URL(process.env.LEMMA_URL ?? 'http://127.0.0.1:4317');
@@ -110,7 +116,7 @@ async function request(path: string, payload?: unknown): Promise<string> {
     response = await fetch(`${baseUrl()}${path}`, {
       method: payload === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', 'X-Lemma-Actor': 'cli' },
       body: payload === undefined ? undefined : JSON.stringify(payload),
-      signal: AbortSignal.timeout(path === '/api/check' ? 330_000 : path === '/api/lean/environment' ? 15_000 : 5_000),
+      signal: AbortSignal.timeout(path === '/api/check' || path === '/api/jupyter/run' ? 330_000 : path.startsWith('/api/jupyter/') && (path.endsWith('/environment') || path.endsWith('/restart')) ? 30_000 : path === '/api/lean/environment' ? 15_000 : 5_000),
     });
   } catch (error) { throw new CliError(`Cannot reach Lemma at ${baseUrl()}. Start it with lemma desktop or lemma serve. ${error instanceof Error ? error.message : ''}`, 'connection_failed'); }
   if (!response.ok) throw await responseError(response);
@@ -168,6 +174,50 @@ function environmentFrom(body: string): LeanEnvironment {
   const diagnostics = value.diagnostics.map((diagnostic: unknown): string => { if (typeof diagnostic !== 'string') throw new Error('Server returned invalid environment diagnostics.'); return diagnostic; });
   return { status: value.status, projectRoot: value.projectRoot, toolchain: value.toolchain, version: value.version, lake: value.lake, libraries, diagnostics };
 }
+function printPython(body: string, json: boolean, expected?: { revision: number; blocks: { id: string; source: string }[] }): void {
+  const { workspace, envelope } = stateFrom(body);
+  const jupyter = parseJupyterState(envelope.jupyter);
+  let results: JupyterRun[] = [];
+  let incomplete = false;
+  if (expected) {
+    const matches = (candidate: JupyterRun, block: { id: string; source: string }): boolean => candidate.id === block.id && candidate.revision === expected.revision && candidate.source === block.source;
+    const session = jupyter.session ?? expected.blocks.map(block => jupyter.results.find(candidate => matches(candidate, block))?.session).find(value => value !== undefined);
+    for (const block of expected.blocks) {
+      const result = jupyter.results.find(candidate => matches(candidate, block) && candidate.session === session);
+      if (!result || result.status === 'running') {
+        incomplete = true;
+        break;
+      }
+      results.push(result);
+      if (result.status !== 'ok') break;
+    }
+    if (workspace.revision !== expected.revision || expected.blocks.some(block => workspace.blocks.find(candidate => candidate.id === block.id)?.python !== block.source)) throw new Error('The workspace changed during Python execution. Read the current source and run it again.');
+    if (results.some(result => result.status !== 'ok')) process.exitCode = 1;
+  }
+  const requireComplete = (): void => {
+    if (incomplete) throw new CliError('Python execution stopped before all requested results were available. Read the shared results and run the remaining cells again.', 'execution_incomplete', { completedIds: results.map(result => result.id), requestedIds: expected?.blocks.map(block => block.id) ?? [] });
+  };
+  if (json) { console.log(JSON.stringify(envelope, null, 2)); requireComplete(); return; }
+  if (!expected) { console.log(`Jupyter: ${jupyter.status}`); if (jupyter.diagnostics) console.log(jupyter.diagnostics); return; }
+  for (const result of results) {
+    console.log(`Python: ${result.status} · ${result.id} · execution ${result.executionCount ?? '—'} · revision ${result.revision}`);
+    for (const output of result.outputs) {
+      if (output.output_type === 'stream') process.stdout.write(output.text);
+      else if (output.output_type === 'error') console.log(output.traceback.length ? output.traceback.join('\n') : `${output.ename}: ${output.evalue}`);
+      else if (output.data['text/plain']) console.log(output.data['text/plain']);
+      else console.log(`[${Object.keys(output.data).join(', ')} output — visible in the app or --json]`);
+    }
+    if (result.diagnostics.trim()) console.log(result.diagnostics.trim());
+  }
+  requireComplete();
+}
+async function runPython(workspace: Workspace, id: string | undefined, json: boolean): Promise<void> {
+  const targets = id === undefined ? workspace.blocks.filter(block => block.python?.trim()) : workspace.blocks.filter(block => block.id === id);
+  if (!targets.length) throw new Error(id === undefined ? 'The workspace has no Python source to run.' : `Unknown block: ${id}.`);
+  if (targets.some(block => !block.python?.trim())) throw new Error('The selected block has no Python source. Use lemma set <id> --python-file <path>.');
+  const blocks = targets.map(block => ({ id: block.id, source: block.python ?? '' }));
+  printPython(await request('/api/jupyter/run', { ...(id === undefined ? {} : { id }), revision: workspace.revision }), json, { revision: workspace.revision, blocks });
+}
 async function readSource(path: string): Promise<string> {
   if (path !== '-') return readFile(resolve(path), 'utf8');
   const chunks: Buffer[] = [];
@@ -180,7 +230,7 @@ async function readSource(path: string): Promise<string> {
   }
   return Buffer.concat(chunks).toString('utf8');
 }
-async function sourceOption(args: Arguments, name: 'content' | 'lean'): Promise<string | undefined> {
+async function sourceOption(args: Arguments, name: 'content' | 'lean' | 'python'): Promise<string | undefined> {
   const inline = args.options.get(name);
   const file = args.options.get(`${name}-file`);
   if (inline !== undefined && file !== undefined) throw new Error(`Choose --${name} or --${name}-file.`);
@@ -194,8 +244,10 @@ async function blockFields(args: Arguments): Promise<BlockPatch> {
   if (blockKind !== undefined) patch.kind = kind(blockKind);
   const content = await sourceOption(args, 'content');
   const lean = await sourceOption(args, 'lean');
+  const python = await sourceOption(args, 'python');
   if (content !== undefined) patch.content = content;
   if (lean !== undefined) patch.lean = lean;
+  if (python !== undefined) patch.python = python;
   return patch;
 }
 async function watch(args: Arguments): Promise<void> {
@@ -277,7 +329,7 @@ async function main(): Promise<void> {
       if (parsed.flags.has('json')) console.log(JSON.stringify(envelope, null, 2));
       else {
         console.log(`${workspace.title}\nRevision ${workspace.revision} · ${workspace.blocks.length} blocks`);
-        for (const block of workspace.blocks) console.log(`${block.id.padEnd(24)} ${block.kind} · ${block.title || 'Untitled'}${block.lean.trim() ? ' · Lean source' : ''}`);
+        for (const block of workspace.blocks) console.log(`${block.id.padEnd(24)} ${block.kind} · ${block.title || 'Untitled'}${block.lean.trim() ? ' · Lean source' : ''}${block.python?.trim() ? ' · Python source' : ''}`);
       }
       return;
     }
@@ -292,6 +344,7 @@ async function main(): Promise<void> {
         console.log(`${block.id} · ${block.kind} · revision ${workspace.revision}\n${block.title || 'Untitled'}`);
         if (block.content) console.log(`\n${block.content}`);
         if (block.lean) console.log(`\nLean:\n${block.lean}`);
+        if (block.python) console.log(`\nPython:\n${block.python}`);
       }
       return;
     }
@@ -300,16 +353,18 @@ async function main(): Promise<void> {
       await watch(parsed); return;
     }
     case 'add': {
-      const parsed = argumentsFor(args, ['content', 'content-file', 'lean', 'lean-file', 'if-revision'], ['json']); requireCount(parsed, 1, 2);
+      const parsed = argumentsFor(args, ['content', 'content-file', 'lean', 'lean-file', 'python', 'python-file', 'if-revision'], ['json']); requireCount(parsed, 1, 2);
       const action: Extract<Action, { type: 'add' }> = { type: 'add', kind: kind(positional(parsed, 0)) };
       if (parsed.positionals[1] !== undefined) action.title = parsed.positionals[1];
       const content = await sourceOption(parsed, 'content'); const lean = await sourceOption(parsed, 'lean');
+      const python = await sourceOption(parsed, 'python');
       if (content !== undefined) action.content = content;
       if (lean !== undefined) action.lean = lean;
+      if (python !== undefined) action.python = python;
       await send(action, parsed, true); return;
     }
     case 'set': {
-      const parsed = argumentsFor(args, ['title', 'kind', 'content', 'content-file', 'lean', 'lean-file', 'if-revision'], ['json']); requireCount(parsed, 1);
+      const parsed = argumentsFor(args, ['title', 'kind', 'content', 'content-file', 'lean', 'lean-file', 'python', 'python-file', 'if-revision'], ['json']); requireCount(parsed, 1);
       await send({ type: 'update', id: positional(parsed, 0), patch: await blockFields(parsed) }, parsed); return;
     }
     case 'remove': { const parsed = argumentsFor(args, ['if-revision'], ['json']); requireCount(parsed, 1); await send({ type: 'remove', id: positional(parsed, 0) }, parsed); return; }
@@ -343,8 +398,37 @@ async function main(): Promise<void> {
       }
       return;
     }
+    case 'run': {
+      const parsed = argumentsFor(args, ['title', 'if-revision'], ['json']); requireCount(parsed, 1);
+      const path = positional(parsed, 0);
+      const python = await readSource(path);
+      if (!python.trim()) throw new Error('Python source file is empty.');
+      const workspace = await send({ type: 'add', kind: 'python', title: parsed.options.get('title') ?? (path === '-' ? 'Stdin' : basename(path, extname(path))), python }, parsed, true, parsed.flags.has('json'));
+      const block = workspace.blocks.at(-1);
+      if (!block) throw new Error('Server did not retain the submitted Python block.');
+      await runPython(workspace, block.id, parsed.flags.has('json'));
+      return;
+    }
+    case 'python': case 'jupyter': case 'jupy': {
+      const parsed = argumentsFor(args, [], ['all', 'interrupt', 'restart', 'json']); requireCount(parsed, 0, 1);
+      const controls = ['interrupt', 'restart'].filter(flag => parsed.flags.has(flag));
+      if (controls.length > 1 || (controls.length && (parsed.positionals.length || parsed.flags.has('all'))) || (parsed.positionals.length && parsed.flags.has('all'))) throw new Error('Choose a cell id, --all, --interrupt, or --restart.');
+      if (controls[0]) printPython(await request(`/api/jupyter/${controls[0]}`, {}), parsed.flags.has('json'));
+      else await runPython(stateFrom(await request('/api/state')).workspace, parsed.positionals[0], parsed.flags.has('json'));
+      return;
+    }
     case 'doctor': {
-      const parsed = argumentsFor(args, [], ['json']); requireCount(parsed, 0);
+      const parsed = argumentsFor(args, [], ['json', 'jupyter']); requireCount(parsed, 0);
+      if (parsed.flags.has('jupyter')) {
+        const environment = parseJupyterEnvironment(JSON.parse(await request('/api/jupyter/environment')));
+        if (parsed.flags.has('json')) console.log(JSON.stringify(environment, null, 2));
+        else {
+          console.log(`Jupyter environment: ${environment.status}\nPython: ${environment.python}\nVersion: ${environment.version ?? 'unavailable'}`);
+          for (const diagnostic of environment.diagnostics) console.log(diagnostic);
+        }
+        if (environment.status !== 'ready') process.exitCode = 1;
+        return;
+      }
       const environment = environmentFrom(await request('/api/lean/environment'));
       if (parsed.flags.has('json')) console.log(JSON.stringify(environment, null, 2));
       else {

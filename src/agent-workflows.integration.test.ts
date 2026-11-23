@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseWorkspace, type Workspace } from './model.ts';
+import { parseJupyterState } from './jupyter-protocol.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const launcher = join(root, 'bin', 'lemma.mjs');
@@ -77,7 +78,7 @@ async function fixture(context: TestContext) {
   await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
   const url = `http://127.0.0.1:${port}`;
   const data = join(directory, 'data');
-  const env = { ...process.env, LEMMA_PORT: String(port), LEMMA_URL: url, LEMMA_DATA_DIR: data, LEMMA_LEAN: join(directory, 'no-lean-installed') };
+  const env = { ...process.env, LEMMA_PORT: String(port), LEMMA_URL: url, LEMMA_DATA_DIR: data, LEMMA_LEAN: join(directory, 'no-lean-installed'), LEMMA_PYTHON: join(directory, 'no-python-installed') };
   const service = spawn(process.execPath, [launcher, 'serve'], { cwd: directory, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
   service.stdout?.on('data', (chunk: Buffer) => { output += chunk.toString(); });
@@ -257,6 +258,38 @@ test('stdin and JSON results cover publishing, reordering, removing, checking, a
   const reset = await cli(['reset', '--if-revision', String(removedState.workspace.revision), '--json']);
   assert.equal(reset.code, 0, reset.stderr);
   assert.deepEqual(envelope(reset.stdout).workspace.blocks, []);
+});
+
+test('batch reset clears retained execution results when a new block reuses the old id', { timeout: 15_000 }, async context => {
+  const { cli, state, data } = await fixture(context);
+  const added = await cli(['add', 'python', 'Shared cell', '--python', 'print("old execution")', '--json']);
+  assert.equal(added.code, 0, added.stderr);
+  const beforeRun = envelope(added.stdout);
+  const block = beforeRun.workspace.blocks[0];
+  assert.ok(block);
+  // The nonexistent configured interpreter produces retained diagnostics without requiring Python.
+  const ran = await cli(['python', block.id, '--json']);
+  assert.equal(ran.code, 1);
+  const prior = parseJupyterState(JSON.parse(ran.stdout).jupyter);
+  assert.equal(prior.results.length, 1);
+  assert.equal(prior.results[0]?.id, block.id);
+  assert.equal(prior.results[0]?.status, 'unavailable');
+  const replacement = { type: 'add', kind: 'python', title: block.title, python: 'print("new source")' };
+  const invalid = await cli(['batch', '-', '--if-revision', String(beforeRun.workspace.revision), '--json'], JSON.stringify([{ type: 'reset' }, replacement, { type: 'remove', id: 'absent' }]));
+  assert.equal(invalid.code, 1);
+  jsonFailure(invalid);
+  assert.deepEqual((await state()).workspace, beforeRun.workspace);
+  const retained = await cli(['status', '--json']);
+  assert.equal(retained.code, 0, retained.stderr);
+  assert.deepEqual(parseJupyterState(JSON.parse(retained.stdout).jupyter), prior, 'A failed batch must preserve execution results.');
+
+  const reset = await cli(['batch', '-', '--if-revision', String(beforeRun.workspace.revision), '--json'], JSON.stringify([{ type: 'reset' }, replacement]));
+  assert.equal(reset.code, 0, reset.stderr);
+  const replacementState = envelope(reset.stdout);
+  assert.equal(replacementState.workspace.blocks[0]?.id, block.id);
+  assert.equal(replacementState.workspace.blocks[0]?.python, replacement.python);
+  assert.deepEqual(parseJupyterState(JSON.parse(reset.stdout).jupyter).results, [], 'Reusing an id must not attach the old execution to the replacement block.');
+  assert.deepEqual(parseJupyterState(JSON.parse(await readFile(join(data, 'jupyter.json'), 'utf8'))).results, []);
 });
 
 test('CLI watch streams revisions and proof updates with bounded waits and clean cancellation', { timeout: 20_000 }, async context => {
