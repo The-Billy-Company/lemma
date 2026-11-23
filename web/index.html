@@ -20,10 +20,10 @@
     <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4"/></symbol>
   </svg>
   <aside class="sidebar" aria-label="Workspace navigation">
-    <a class="brand" href="/" aria-label="Lemma home"><span class="brand-mark">λ</span><span>lemma<span class="brand-period">.</span></span></a>
+    <a class="brand" href="/" title="Lemma home"><span class="brand-mark" aria-hidden="true">λ</span><span>lemma<span class="brand-period" aria-hidden="true">.</span></span></a>
     <div class="sidebar-label">YOUR WORKSPACE</div>
-    <button class="nav-link active" data-tab="notebook"><svg class="icon nav-icon" aria-hidden="true"><use href="#icon-notebook"/></svg><span id="sidebar-title">Untitled</span><span class="nav-active-dot" aria-hidden="true"></span></button>
-    <button class="nav-link" data-tab="lean"><span class="nav-icon lean-icon" aria-hidden="true">∀</span><span>Lean source</span><span class="tiny-tag">4</span></button>
+    <button class="nav-link active" data-tab="notebook" aria-label="Notebook: Untitled" title="Notebook"><svg class="icon nav-icon" aria-hidden="true"><use href="#icon-notebook"/></svg><span id="sidebar-title">Untitled</span><span class="nav-active-dot" aria-hidden="true"></span></button>
+    <button class="nav-link" data-tab="lean" title="Lean source"><span class="nav-icon lean-icon" aria-hidden="true">∀</span><span>Lean source</span><span class="tiny-tag" aria-hidden="true">4</span></button>
     <div class="sidebar-label contents-label"><span>ON THIS PAGE</span><span id="thought-count" class="contents-count">0</span></div>
     <nav id="outline" aria-label="Notebook contents"><span class="outline-empty">Your thoughts will find<br>a place here.</span></nav>
     <div class="sidebar-bottom">
@@ -39,7 +39,7 @@
     </header>
     <main>
       <div class="page-heading">
-        <div class="heading-copy"><div class="eyebrow"><span class="eyebrow-line" aria-hidden="true"></span>A WORK IN THOUGHT</div><input id="project-title" class="project-title" aria-label="Project title" value="Untitled" maxlength="160"><p>Ideas, definitions, and the space between them.</p></div>
+        <div class="heading-copy"><div class="eyebrow"><span class="eyebrow-line" aria-hidden="true"></span>A WORK IN THOUGHT</div><textarea id="project-title" class="project-title" aria-label="Project title" rows="1" maxlength="160" spellcheck="false">Untitled</textarea><p>Ideas, definitions, and the space between them.</p></div>
         <div class="heading-action"><button id="add-block" class="button primary"><svg class="icon" aria-hidden="true"><use href="#icon-plus"/></svg>Add a thought<kbd aria-hidden="true">⌘ K</kbd></button><span class="action-caption">One thought leads to another.</span></div>
       </div>
       <div class="tabbar">
@@ -49,7 +49,7 @@
       <section id="notebook-view" class="view active" role="tabpanel" aria-labelledby="notebook-tab" tabindex="0">
         <div class="notebook-meta"><span id="notebook-caption">A blank page. An open possibility.</span><span class="formal-count"><span id="formal-count">0</span> formalized</span></div>
         <div id="empty-state" class="empty-state">
-          <div class="empty-copy"><div class="eyebrow">NO PERFECT BEGINNING REQUIRED</div><h1>Leave room<br>for <em>an idea.</em></h1><p>A question. A definition. A half-formed thought.<br>Start with what you have. Give it shape as you go.</p><button id="first-thought" class="button primary">Make the first mark<svg class="icon" aria-hidden="true"><use href="#icon-arrow"/></svg></button><span class="empty-caption">A blank page, with nothing assumed.</span></div>
+          <div class="empty-copy"><div class="eyebrow">NO PERFECT BEGINNING REQUIRED</div><h1>Leave room<br>for <em>an idea.</em></h1><p>A question. A definition. A half-formed thought.<br> Start with what you have. Give it shape as you go.</p><button id="first-thought" class="button primary">Make the first mark<svg class="icon" aria-hidden="true"><use href="#icon-arrow"/></svg></button><span class="empty-caption">A blank page, with nothing assumed.</span></div>
           <div class="empty-illustration" aria-hidden="true">
             <svg class="thought-figure" viewBox="0 0 320 320" fill="none"><defs><pattern id="figure-dots" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".8" fill="currentColor" opacity=".17"/></pattern></defs><rect x="0" y="0" width="320" height="320" fill="url(#figure-dots)"/><path class="figure-axis" d="M160 20v280M20 160h280"/><circle class="figure-orbit orbit-one" cx="133" cy="156" r="88"/><circle class="figure-orbit orbit-two" cx="187" cy="156" r="88"/><path class="figure-curve" d="M43 249c35-12 44-120 97-95s69-81 130-93"/><circle class="figure-node" cx="73" cy="219" r="4"/><circle class="figure-node" cx="237" cy="81" r="4"/><circle class="figure-center" cx="160" cy="156" r="29"/><text x="160" y="164" text-anchor="middle" class="figure-symbol">∴</text><text x="47" y="65" class="figure-annotation">a little curiosity</text><path class="figure-pencil" d="m120 70 15 26m-2-9 2 9-9-3"/><text x="206" y="273" class="figure-annotation figure-therefore">a place to begin.</text></svg>
             <div class="figure-caption"><span>01 — THE OPEN QUESTION</span><span>∞</span></div>

@@ -59,7 +59,7 @@ function autosize(field: HTMLTextAreaElement): void {
   field.style.height = 'auto';
   field.style.height = `${field.scrollHeight + 2}px`;
 }
-function sizeEditors(): void { for (const field of document.querySelectorAll<HTMLTextAreaElement>('.block-content,.lean-editor')) autosize(field); }
+function sizeEditors(): void { for (const field of document.querySelectorAll<HTMLTextAreaElement>('.project-title,.block-content,.lean-editor')) autosize(field); }
 const escape = (value: string): string => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 const kinds: Record<Block['kind'], { name: string; symbol: string; placeholder: string }> = {
   text: { name: 'Note', symbol: '¶', placeholder: 'Write something worth thinking about…' },
@@ -158,7 +158,7 @@ async function saveBlock(id: string): Promise<boolean> {
 async function saveTitle(): Promise<boolean> {
   if (titleSaving) { const success = await titleSaving; return success && titleDirty ? saveTitle() : success; }
   if (!titleDirty) return true;
-  const field = element('project-title', HTMLInputElement), original = field.value;
+  const field = element('project-title', HTMLTextAreaElement), original = field.value;
   titleSaving = (async (): Promise<boolean> => {
     saveState('saving');
     try {
@@ -207,7 +207,7 @@ function wireBlock(block: Block, container: HTMLElement): void {
     const open = expanded.has(block.id);
     const editor = container.querySelector<HTMLElement>('.lean-editor-wrap'); if (editor) editor.hidden = !open;
     const toggle = container.querySelector<HTMLButtonElement>('.block-lean');
-    if (toggle) { toggle.setAttribute('aria-expanded', String(open)); toggle.textContent = open ? 'Hide source ↑' : 'Lean source ↗'; }
+    if (toggle) { toggle.setAttribute('aria-expanded', String(open)); toggle.textContent = open ? 'Hide source' : 'Lean source'; }
     requestAnimationFrame(() => { const field = container.querySelector<HTMLTextAreaElement>('.lean-editor'); if (field) { autosize(field); if (open) field.focus({ preventScroll: true }); } });
   });
 }
@@ -224,7 +224,7 @@ function renderBlocks(workspace: Workspace): void {
       const article = document.createElement('article');
       article.className = 'block'; article.dataset.id = block.id; article.dataset.kind = block.kind;
       article.setAttribute('aria-label', `${kind.name}: ${block.title || 'Untitled'}`);
-      article.innerHTML = `<div class="block-top"><span class="block-type"><span class="symbol" aria-hidden="true">${kind.symbol}</span><span class="block-type-label">${kind.name}</span><span class="block-number">${String(index + 1).padStart(2, '0')}</span></span><button class="icon-button block-delete" aria-label="Remove ${escape(block.title || kind.name)}" title="Remove this thought">×</button></div><div class="block-body"><input class="block-title" aria-label="${escape(block.id)} title" maxlength="160" placeholder="Untitled ${kind.name.toLowerCase()}" value="${escape(draft.title)}"><textarea class="block-content" aria-label="${escape(block.id)} content" spellcheck="false" maxlength="40000" rows="2" placeholder="${kind.placeholder}">${escape(draft.content)}</textarea></div><div id="lean-editor-${escape(block.id)}" class="lean-editor-wrap" ${expanded.has(block.id) ? '' : 'hidden'}><p class="lean-editor-label">Optional Lean declarations · checked when you choose Check in Lean.</p><textarea class="lean-editor" spellcheck="false" maxlength="40000" rows="3" aria-label="${escape(block.id)} Lean source" placeholder="Lean declarations…">${escape(draft.lean)}</textarea></div><div class="block-footer"><span class="conversion-status" data-conversion="${escape(block.id)}">Open to interpretation</span><button class="block-lean" aria-expanded="${expanded.has(block.id)}" aria-controls="lean-editor-${escape(block.id)}">${expanded.has(block.id) ? 'Hide source ↑' : 'Lean source ↗'}</button></div>`;
+      article.innerHTML = `<div class="block-top"><span class="block-type"><span class="symbol" aria-hidden="true">${kind.symbol}</span><span class="block-type-label">${kind.name}</span><span class="block-number">${String(index + 1).padStart(2, '0')}</span></span><button class="icon-button block-delete" aria-label="Remove ${escape(block.title || kind.name)}" title="Remove this thought">×</button></div><div class="block-body"><input class="block-title" aria-label="${escape(block.id)} title" maxlength="160" placeholder="Untitled ${kind.name.toLowerCase()}" value="${escape(draft.title)}"><textarea class="block-content" aria-label="${escape(block.id)} content" spellcheck="false" maxlength="40000" rows="2" placeholder="${kind.placeholder}">${escape(draft.content)}</textarea></div><div id="lean-editor-${escape(block.id)}" class="lean-editor-wrap" ${expanded.has(block.id) ? '' : 'hidden'}><p class="lean-editor-label">Optional Lean declarations · checked when you choose Check in Lean.</p><textarea class="lean-editor" spellcheck="false" maxlength="40000" rows="3" aria-label="${escape(block.id)} Lean source" placeholder="Lean declarations…">${escape(draft.lean)}</textarea></div><div class="block-footer"><span class="conversion-status" data-conversion="${escape(block.id)}">Open to interpretation</span><button class="block-lean" aria-expanded="${expanded.has(block.id)}" aria-controls="lean-editor-${escape(block.id)}">${expanded.has(block.id) ? 'Hide source' : 'Lean source'}</button></div>`;
       if (container) { observer.unobserve(container); container.replaceWith(article); }
       container = article; wireBlock(block, container);
     }
@@ -280,7 +280,8 @@ function render(): void {
   if (!current) return;
   const { workspace, proof, conversions } = current;
   text('revision', `r${workspace.revision}`); text('sidebar-title', workspace.title); text('breadcrumb-title', workspace.title);
-  if (!titleDirty) element('project-title', HTMLInputElement).value = workspace.title;
+  document.querySelector<HTMLButtonElement>('.sidebar [data-tab="notebook"]')?.setAttribute('aria-label', `Notebook: ${workspace.title}`);
+  if (!titleDirty) element('project-title', HTMLTextAreaElement).value = workspace.title;
   document.title = `Lemma — ${workspace.title}`;
   element('empty-state', HTMLDivElement).hidden = workspace.blocks.length > 0;
   button('append-block').hidden = workspace.blocks.length === 0;
@@ -346,8 +347,19 @@ element('add-form', HTMLFormElement).addEventListener('submit', event => {
 });
 for (const id of ['cli-help', 'mobile-cli']) button(id).addEventListener('click', () => element('cli-dialog', HTMLDialogElement).showModal());
 button('close-cli').addEventListener('click', () => element('cli-dialog', HTMLDialogElement).close());
-element('project-title', HTMLInputElement).addEventListener('input', () => { titleDirty = true; saveState('dirty'); });
-element('project-title', HTMLInputElement).addEventListener('change', () => { void saveTitle(); });
+element('project-title', HTMLTextAreaElement).addEventListener('input', event => {
+  const field = event.currentTarget as HTMLTextAreaElement;
+  if (/[\r\n]/.test(field.value)) {
+    const selection = field.selectionStart;
+    field.value = field.value.replace(/[\r\n]/g, ' '); field.setSelectionRange(selection, selection);
+  }
+  titleDirty = true; saveState('dirty'); autosize(field);
+});
+element('project-title', HTMLTextAreaElement).addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || event.isComposing) return;
+  event.preventDefault(); element('project-title', HTMLTextAreaElement).blur(); void saveTitle();
+});
+element('project-title', HTMLTextAreaElement).addEventListener('change', () => { void saveTitle(); });
 function checkLean(): void {
   if (checkPending) return;
   checkPending = true; render();
