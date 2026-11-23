@@ -117,13 +117,28 @@ test('server isolates persistence, coalesces checks, and never publishes stale p
 test('desktop service closes its listener and running checker when its owner pipe ends', { timeout: 10_000 }, async (context) => {
   const directory = await mkdtemp(join(tmpdir(), 'lemma-desktop-test-'));
   const data = join(directory, 'data');
+  const project = join(directory, 'lean-project');
   const checkerPidFile = join(directory, 'checker.pid');
   const checker = join(directory, 'pending-checker.mjs');
+  const lake = join(directory, 'lake.mjs');
+  // This test exercises process ownership, not library verification. Keep its
+  // hanging checker and environment resolution isolated from the real Lake project.
+  await mkdir(project);
+  await writeFile(join(project, 'lean-toolchain'), 'leanprover/lean4:v4.36.0\n');
+  await writeFile(join(project, 'lake-manifest.json'), JSON.stringify({ packages: [{ name: 'mathlib', rev: 'a'.repeat(40) }, { name: 'cslib', rev: 'b'.repeat(40) }] }));
+  for (const [name, module] of [['mathlib', 'Mathlib'], ['cslib', 'Cslib']] as const) {
+    const library = join(project, '.lake', 'packages', name);
+    await mkdir(join(library, '.lake', 'build', 'lib', 'lean'), { recursive: true });
+    await writeFile(join(library, `${module}.lean`), '-- Lifecycle-only fixture.\n');
+    await writeFile(join(library, '.lake', 'build', 'lib', 'lean', `${module}.olean`), 'lifecycle fixture');
+  }
+  await writeFile(lake, `#!/usr/bin/env node\nif (process.argv.slice(2).join(' ') !== 'env') process.exit(1);\nconsole.log(${JSON.stringify(`LEAN_PATH=${project}\nLEAN_SYSROOT=${project}`)});\n`);
+  await chmod(lake, 0o755);
   await writeFile(checker, `#!/usr/bin/env node\nimport { writeFileSync } from 'node:fs';\nif (process.argv.includes('--short-version')) { console.log('4.36.0'); } else { writeFileSync(${JSON.stringify(checkerPidFile)}, String(process.pid)); setInterval(() => {}, 1000); }\n`);
   await chmod(checker, 0o755);
   const port = await unusedPort();
   const url = `http://127.0.0.1:${port}`;
-  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/server.ts'], { cwd: root, env: { ...process.env, LEMMA_PORT: String(port), LEMMA_DATA_DIR: data, LEMMA_DESKTOP: '1', LEMMA_LEAN: checker }, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/server.ts'], { cwd: root, env: { ...process.env, LEMMA_PORT: String(port), LEMMA_DATA_DIR: data, LEMMA_DESKTOP: '1', LEMMA_LEAN: checker, LEMMA_LAKE: lake, LEMMA_LEAN_PROJECT: project }, stdio: ['pipe', 'pipe', 'pipe'] });
   let output = '';
   child.stdout?.on('data', (chunk: Buffer) => { output += chunk.toString(); });
   child.stderr?.on('data', (chunk: Buffer) => { output += chunk.toString(); });
@@ -137,13 +152,17 @@ test('desktop service closes its listener and running checker when its owner pip
   const headers = { 'Content-Type': 'application/json' };
   const added = await fetch(`${url}/api/action`, { method: 'POST', headers, body: JSON.stringify({ type: 'add', kind: 'theorem', lean: 'theorem identity (n : Nat) : n = n := rfl' }) });
   assert.equal(added.status, 200);
-  const checking = fetch(`${url}/api/check`, { method: 'POST', headers, body: '{}', signal: AbortSignal.timeout(5000) }).catch(() => undefined);
+  let finishedBeforeShutdown: string | undefined;
+  const checking = fetch(`${url}/api/check`, { method: 'POST', headers, body: '{}', signal: AbortSignal.timeout(5000) })
+    .then(async response => { finishedBeforeShutdown = `HTTP ${response.status}: ${await response.text()}`; })
+    .catch((error: unknown) => { finishedBeforeShutdown = error instanceof Error ? error.message : String(error); });
   let checkerPid: number;
   while (true) {
     try {
       checkerPid = Number(await readFile(checkerPidFile, 'utf8'));
       if (Number.isSafeInteger(checkerPid) && checkerPid > 0) break;
     } catch { /* Wait for this service's checker. */ }
+    assert.equal(finishedBeforeShutdown, undefined, `Check finished before the hanging checker started: ${finishedBeforeShutdown}\n${output}`);
     assert.ok(performance.now() < until, `Checker did not start: ${output}`);
     await delay(20);
   }

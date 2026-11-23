@@ -4,10 +4,11 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { stripTypeScriptTypes } from 'node:module';
 import { generateLean, compileWorkspace, checkLean, inspectLeanEnvironment, type LeanEnvironment } from './lean.ts';
-import { initialWorkspace, parseWorkspace, parseAction, parseCheckRequest, applyAction, RevisionConflict, type Workspace } from './model.ts';
+import { initialWorkspace, parseWorkspace, parseAction, parseCheckRequest, applyAction, ConflictError, RevisionConflict, type Workspace } from './model.ts';
 import { packageRoot as root, runtimeRoot, dataDirectory as data } from './runtime.ts';
 import { JupyterKernel, inspectJupyterEnvironment } from './jupyter.ts';
 import { emptyJupyterState, parseJupyterState, type JupyterState, type JupyterRun, type JupyterEnvironment } from './jupyter-protocol.ts';
+import { serveEditorAsset } from './assets.ts';
 
 const port = Number(process.env.LEMMA_PORT ?? 4317);
 const desktopOwned = process.env.LEMMA_DESKTOP === '1';
@@ -231,6 +232,7 @@ const server = createServer((request, response) => {
   void handle(request, response).catch((error: unknown) => {
     if (!response.headersSent) {
       if (error instanceof RevisionConflict) sendJson(response, 409, { error: error.message, code: 'revision_conflict', expectedRevision: error.expectedRevision, currentRevision: error.currentRevision });
+      else if (error instanceof ConflictError) sendJson(response, 409, { error: error.message, code: 'conflict' });
       else sendJson(response, 400, { error: error instanceof Error ? error.message : 'Invalid request.' });
     }
     else response.end();
@@ -332,8 +334,11 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     sendJson(response, 200, snapshot()); return;
   }
   if (request.method === 'GET') {
+    if (await serveEditorAsset(path, response)) return;
     const extension = import.meta.url.endsWith('.ts') ? 'ts' : 'js';
     const assets: Record<string, [string, string]> = { '/': ['web/index.html', 'text/html'], '/style.css': ['web/style.css', 'text/css'], '/app.js': [`web/app.${extension}`, 'text/javascript'], '/drafts.ts': [`web/drafts.${extension}`, 'text/javascript'], '/drafts.js': [`web/drafts.${extension}`, 'text/javascript'], '/src/model.ts': [`src/model.${extension}`, 'text/javascript'], '/src/model.js': [`src/model.${extension}`, 'text/javascript'], '/src/jupyter-protocol.ts': [`src/jupyter-protocol.${extension}`, 'text/javascript'], '/src/jupyter-protocol.js': [`src/jupyter-protocol.${extension}`, 'text/javascript'] };
+    assets['/src/formalization.ts'] = [`src/formalization.${extension}`, 'text/javascript'];
+    assets['/src/formalization.js'] = [`src/formalization.${extension}`, 'text/javascript'];
     const asset = assets[path];
     if (asset) {
       const source = await readFile(join(runtimeRoot, asset[0]), 'utf8');

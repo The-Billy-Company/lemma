@@ -1,9 +1,12 @@
-import { parseWorkspace, type Workspace, type Block, type Action } from '../src/model.ts';
-import { acknowledgeDraft, draftValues, editDraft, hasFormalEdits, reconcileDrafts, type Draft, type DraftField, type RecoveredDraft } from './drafts.ts';
+import { parseWorkspace, sameBlock, type Workspace, type Block, type Action, type BlockPatch, type Proposal } from '../src/model.ts';
+import { formalizationContexts } from '../src/formalization.ts';
+import { acknowledgeDraft, draftValues, editDraft, draftExpected, draftConflicts, rebaseDraft, hasFormalEdits, reconcileDrafts, type Draft, type DraftField, type RecoveredDraft } from './drafts.ts';
+import { NotebookEditor } from './editor.ts';
+import { parseLocalDrafts, serializeLocalDrafts } from './local-drafts.ts';
 import { parseJupyterState, parseJupyterEnvironment, type JupyterState, type JupyterRun, type JupyterOutput } from '../src/jupyter-protocol.ts';
 
 interface Proof { status: 'idle' | 'checking' | 'verified' | 'failed' | 'unavailable'; revision: number; diagnostics: string; durationMs: number; version: string | null }
-interface Conversion { id: string; status: 'generated' | 'attached' | 'unformalized'; reason: string }
+interface Conversion { id: string; status: 'generated' | 'attached' | 'unformalized'; reason: string; correspondence: 'none' | 'generated' | 'unreviewed' | 'current' | 'stale'; correspondenceReason: string }
 interface Snapshot { workspace: Workspace; proof: Proof; leanSource: string; conversions: Conversion[]; jupyter: JupyterState }
 let current: Snapshot | undefined;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -14,6 +17,15 @@ const recoveries = new Map<string, RecoveredDraft>();
 const discarding = new Set<string>();
 const saveFailures = new Set<string>();
 const expanded = new Set<string>();
+const notebookEditors = new Map<string, NotebookEditor>();
+const conflictPreviews = new Map<string, NotebookEditor>();
+const composing = new Set<string>();
+const proposalEditors = new Map<string, { editor: NotebookEditor; baseEditor: NotebookEditor; patch: BlockPatch }>();
+const proposalPatches = new Map<string, BlockPatch>();
+const resolvingProposals = new Set<string>();
+let storageKey: string | undefined;
+let storageFailure = false;
+let titleBase: string | undefined;
 const pythonExpanded = new Set<string>();
 const pythonCollapsed = new Set<string>();
 const outputVersions = new WeakMap<HTMLElement, string>();
@@ -52,11 +64,24 @@ function saveState(state: 'saved' | 'saving' | 'dirty' | 'error', message?: stri
   const indicator = document.getElementById('save-indicator'); if (indicator) indicator.dataset.state = state;
 }
 function updateSaveState(): void {
+  persistDrafts();
   if (saveFailures.size || titleFailed) saveState('error');
   else if (saving.size || titleSaving) saveState('saving');
   else if (drafts.size || titleDirty) saveState('dirty');
   else if (recoveries.size) saveState('dirty', 'Removed drafts available to restore');
+  else if (proposalPatches.size) saveState('dirty', 'Revised proposals saved in this browser · accept when ready');
   else saveState('saved');
+}
+function persistDrafts(): void {
+  if (!storageKey) return;
+  try {
+    if (!drafts.size && !recoveries.size && !titleDirty && !proposalPatches.size) localStorage.removeItem(storageKey);
+    else localStorage.setItem(storageKey, serializeLocalDrafts({ drafts, recoveries, proposalPatches, ...(titleDirty ? { title: { value: element('project-title', HTMLTextAreaElement).value, base: titleBase ?? current?.workspace.title ?? 'Untitled' } } : {}) }));
+    storageFailure = false;
+  } catch {
+    if (!storageFailure) notify('This browser could not retain unsaved drafts. Keep this window open until changes are saved.', true);
+    storageFailure = true;
+  }
 }
 function setActiveBlock(id: string): void {
   activeBlock = id;
@@ -103,7 +128,9 @@ function receive(value: unknown): void {
   const workspace = parseWorkspace(value.workspace), proof = readProof(value.proof);
   const conversions = value.conversions.map((item: unknown): Conversion => {
     if (typeof item !== 'object' || item === null || !('id' in item) || !('status' in item) || !('reason' in item) || typeof item.id !== 'string' || typeof item.reason !== 'string' || (item.status !== 'generated' && item.status !== 'attached' && item.status !== 'unformalized')) throw new Error('Invalid conversion response.');
-    return { id: item.id, status: item.status, reason: item.reason };
+    const correspondence = 'correspondence' in item ? item.correspondence : 'none';
+    if (correspondence !== 'none' && correspondence !== 'generated' && correspondence !== 'unreviewed' && correspondence !== 'current' && correspondence !== 'stale') throw new Error('Invalid formal correspondence.');
+    return { id: item.id, status: item.status, reason: item.reason, correspondence, correspondenceReason: 'correspondenceReason' in item && typeof item.correspondenceReason === 'string' ? item.correspondenceReason : '' };
   });
   if (proof.revision !== workspace.revision) throw new Error('Proof revision mismatch.');
   if (current && workspace.revision < current.workspace.revision) return;
@@ -132,6 +159,10 @@ async function requestAction(action: Action): Promise<void> {
     const response = await fetch('/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(action), signal: AbortSignal.timeout(10_000) });
     if (!response.ok) {
       const failure: unknown = await response.json();
+      if (response.status === 409) {
+        const latest = await fetch('/api/state', { signal: AbortSignal.timeout(10_000) });
+        if (latest.ok) receive(await latest.json());
+      }
       throw new Error(typeof failure === 'object' && failure !== null && 'error' in failure && typeof failure.error === 'string' ? failure.error : 'Could not save this change.');
     }
     receive(await response.json());
@@ -159,15 +190,23 @@ async function saveBlock(id: string): Promise<boolean> {
   const pending = saving.get(id);
   if (pending) { const success = await pending; return !drafts.has(id) ? true : success ? saveBlock(id) : false; }
   const draft = drafts.get(id); if (!draft) return true;
+  if (composing.has(id)) return false;
+  const block = current?.workspace.blocks.find(block => block.id === id);
+  if (!block) return false;
+  if (draftConflicts(block, draft).length) { saveFailures.add(id); render(); updateSaveState(); return false; }
   const submitted = { ...draft.patch };
+  const expected = draftExpected(draft);
+  const alreadySaved: Partial<typeof submitted> = {};
+  for (const field of Object.keys(submitted) as DraftField[]) if ((block[field] ?? '') === submitted[field]) { alreadySaved[field] = submitted[field]; delete submitted[field]; delete expected[field]; }
+  if (!Object.keys(submitted).length) { drafts.delete(id); saveFailures.delete(id); render(); updateSaveState(); return true; }
   const operation = (async (): Promise<boolean> => {
     saveState('saving');
     try {
-      await requestAction({ type: 'update', id, patch: submitted });
+      await requestAction({ type: 'update', id, patch: submitted, expected, ...('lean' in submitted ? { expectedRevision: current?.workspace.revision } : {}) });
       const latest = drafts.get(id);
       const saved = current?.workspace.blocks.find(block => block.id === id);
       if (latest && saved) {
-        const remaining = acknowledgeDraft(latest, submitted, saved);
+        const remaining = acknowledgeDraft(latest, { ...alreadySaved, ...submitted }, saved);
         if (remaining) drafts.set(id, remaining); else drafts.delete(id);
       }
       saveFailures.delete(id);
@@ -187,11 +226,13 @@ async function saveTitle(): Promise<boolean> {
   if (titleSaving) { const success = await titleSaving; return success && titleDirty ? saveTitle() : success; }
   if (!titleDirty) return true;
   const field = element('project-title', HTMLTextAreaElement), original = field.value;
+  if (current && titleBase !== undefined && current.workspace.title !== titleBase && current.workspace.title !== original) { titleFailed = true; renderTitleConflict(); updateSaveState(); return false; }
   titleSaving = (async (): Promise<boolean> => {
     saveState('saving');
     try {
-      await requestAction({ type: 'title', text: original.trim() || 'Untitled' });
-      if (field.value === original) { titleDirty = false; field.value = current?.workspace.title ?? original; }
+      await requestAction({ type: 'title', text: original.trim() || 'Untitled', expectedRevision: current?.workspace.revision });
+      if (field.value === original) { titleDirty = false; titleBase = undefined; field.value = current?.workspace.title ?? original; }
+      else titleBase = original.trim() || 'Untitled';
       titleFailed = false;
       return true;
     } catch { titleFailed = true; return false; }
@@ -206,18 +247,100 @@ async function flushEdits(): Promise<void> {
     if (results.some(success => !success)) throw new Error('Save your changes before running the workspace.');
   }
 }
+function changeBlock(id: string, field: DraftField, value: string): void {
+  const saved = current?.workspace.blocks.find(block => block.id === id); if (!saved) return;
+  const maximum = field === 'title' ? 160 : 40_000;
+  if (value.length > maximum) { notify(`This ${field === 'title' ? 'title' : 'field'} is limited to ${maximum.toLocaleString()} characters. Keep additional work in another block.`, true); render(); return; }
+  drafts.set(id, editDraft(saved, drafts.get(id), field, value));
+  saveFailures.delete(id); render(); updateSaveState();
+  const timer = timers.get(id); if (timer) clearTimeout(timer);
+  timers.set(id, setTimeout(() => { void saveBlock(id); }, 850));
+}
+function beginEquation(id: string): () => void {
+  const block = current?.workspace.blocks.find(block => block.id === id); if (!block) return () => {};
+  const previous = drafts.get(id), dirtyContent = previous?.patch.content !== undefined;
+  const original = draftValues(block, previous).content;
+  if (!dirtyContent) drafts.set(id, editDraft(block, previous, 'content', original));
+  composing.add(id); updateSaveState();
+  return () => {
+    composing.delete(id);
+    const draft = drafts.get(id);
+    if (!dirtyContent && draft?.patch.content === original) {
+      const patch = { ...draft.patch }, base = { ...draft.base }; delete patch.content; delete base.content;
+      if (Object.keys(patch).length) drafts.set(id, { ...draft, patch, base }); else drafts.delete(id);
+    }
+    render(); updateSaveState();
+    if (drafts.has(id)) void saveBlock(id);
+  };
+}
+function pendingFormalBlocks(workspace: Workspace): Set<string> {
+  const pending = new Set<string>();
+  let priorContextChanged = false;
+  for (const block of workspace.blocks) {
+    const draft = drafts.get(block.id), patch = draft?.patch;
+    const authored = Boolean((draft?.patch.lean ?? block.lean).trim());
+    if (patch && ('lean' in patch || ('content' in patch && (authored || block.kind === 'theorem' || block.kind === 'example')))) pending.add(block.id);
+    if (priorContextChanged && authored) pending.add(block.id);
+    if (patch && ('content' in patch || 'lean' in patch || 'python' in patch)) priorContextChanged = true;
+  }
+  return pending;
+}
+function renderTitleConflict(): void {
+  let tray = document.getElementById('title-conflict');
+  const conflicting = titleDirty && titleBase !== undefined && current && current.workspace.title !== titleBase && current.workspace.title !== element('project-title', HTMLTextAreaElement).value;
+  if (!conflicting) { tray?.remove(); return; }
+  if (!tray) {
+    tray = document.createElement('div'); tray.id = 'title-conflict'; tray.className = 'edit-conflict';
+    const label = document.createElement('p'); label.className = 'conflict-label'; tray.append(label);
+    const keep = document.createElement('button'); keep.className = 'button secondary'; keep.textContent = 'Keep my title';
+    keep.addEventListener('click', () => { titleBase = current?.workspace.title; titleFailed = false; void saveTitle(); });
+    const latest = document.createElement('button'); latest.className = 'button secondary'; latest.textContent = 'Use latest title';
+    latest.addEventListener('click', () => { titleDirty = false; titleFailed = false; titleBase = undefined; render(); updateSaveState(); });
+    tray.append(keep, latest); element('project-title', HTMLTextAreaElement).after(tray);
+  }
+  tray.querySelector('.conflict-label')!.textContent = `The workspace was renamed elsewhere to “${current!.workspace.title}”. Your title is retained above.`;
+}
+function renderBlockConflict(block: Block, container: HTMLElement): void {
+  const draft = drafts.get(block.id), fields = draft ? draftConflicts(block, draft) : [];
+  let tray = container.querySelector<HTMLElement>('.edit-conflict');
+  if (!fields.length || saving.has(block.id)) {
+    tray?.remove(); conflictPreviews.get(block.id)?.destroy(); conflictPreviews.delete(block.id); return;
+  }
+  if (!tray) {
+    tray = document.createElement('div'); tray.className = 'edit-conflict'; tray.setAttribute('role', 'status');
+    tray.innerHTML = '<p class="conflict-label"></p><details><summary>Latest saved version</summary><div class="conflict-latest"></div><pre class="conflict-other-fields"></pre></details><div class="conflict-actions"><button type="button" class="button secondary conflict-keep">Keep my version</button><button type="button" class="button secondary conflict-latest-button">Use latest version</button></div>';
+    container.querySelector('.block-body')!.after(tray);
+    const latest = new NotebookEditor(tray.querySelector<HTMLElement>('.conflict-latest')!, { label: `${block.id} latest version`, value: block.content, onChange: () => {} });
+    latest.editor.setEditable(false); latest.host.querySelector<HTMLElement>('.math-toolbar')!.hidden = true; conflictPreviews.set(block.id, latest);
+    tray.querySelector('.conflict-keep')!.addEventListener('click', () => {
+      const saved = current?.workspace.blocks.find(candidate => candidate.id === block.id), local = drafts.get(block.id); if (!saved || !local) return;
+      drafts.set(block.id, rebaseDraft(saved, local)); saveFailures.delete(block.id); void saveBlock(block.id);
+    });
+    tray.querySelector('.conflict-latest-button')!.addEventListener('click', () => {
+      const saved = current?.workspace.blocks.find(candidate => candidate.id === block.id), local = drafts.get(block.id); if (!saved || !local) return;
+      const patch = { ...local.patch }, base = { ...local.base };
+      for (const field of draftConflicts(saved, local)) { delete patch[field]; delete base[field]; }
+      if (Object.keys(patch).length) drafts.set(block.id, { ...local, patch, base }); else drafts.delete(block.id);
+      saveFailures.delete(block.id); render(); updateSaveState(); if (drafts.has(block.id)) void saveBlock(block.id);
+    });
+  }
+  tray.querySelector('.conflict-label')!.textContent = `Changed elsewhere: ${fields.join(', ')}. Your unsaved version is retained in the editor.`;
+  conflictPreviews.get(block.id)?.setValue(block.content);
+  const other = tray.querySelector<HTMLElement>('.conflict-other-fields')!;
+  other.textContent = fields.filter(field => field !== 'content').map(field => `${field}:\n${block[field] ?? ''}`).join('\n\n'); other.hidden = !other.textContent;
+}
 function wireBlock(block: Block, container: HTMLElement): void {
   container.addEventListener('focusin', () => setActiveBlock(block.id));
   observer.observe(container);
-  for (const field of container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input,textarea')) {
+  const host = container.querySelector<HTMLElement>('.block-mathematics');
+  if (host) notebookEditors.set(block.id, new NotebookEditor(host, { label: block.id, value: draftValues(block, drafts.get(block.id)).content,
+    onChange: value => changeBlock(block.id, 'content', value), onBeginEquation: () => beginEquation(block.id) }));
+  for (const field of container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('.block-title,.lean-editor,.python-editor')) {
     field.addEventListener('input', () => {
       const saved = current?.workspace.blocks.find(candidate => candidate.id === block.id); if (!saved) return;
       const key: DraftField = field.classList.contains('block-title') ? 'title' : field.classList.contains('block-content') ? 'content' : field.classList.contains('python-editor') ? 'python' : 'lean';
-      drafts.set(block.id, editDraft(saved, drafts.get(block.id), key, field.value));
-      saveFailures.delete(block.id); render(); updateSaveState();
+      changeBlock(block.id, key, field.value);
       if (field instanceof HTMLTextAreaElement) autosize(field);
-      const timer = timers.get(block.id); if (timer) clearTimeout(timer);
-      timers.set(block.id, setTimeout(() => { void saveBlock(block.id); }, 850));
     });
     field.addEventListener('blur', () => { if (drafts.has(block.id)) void saveBlock(block.id); });
   }
@@ -229,7 +352,7 @@ function wireBlock(block: Block, container: HTMLElement): void {
       try {
         await saving.get(block.id);
         discarding.add(block.id);
-        await requestAction({ type: 'remove', id: block.id });
+        await requestAction({ type: 'remove', id: block.id, expectedRevision: current?.workspace.revision });
         drafts.delete(block.id); saveFailures.delete(block.id); expanded.delete(block.id); pythonExpanded.delete(block.id); render(); updateSaveState();
       } catch { remove.disabled = false; }
       finally { discarding.delete(block.id); }
@@ -267,7 +390,10 @@ function renderBlocks(workspace: Workspace): void {
   const parent = element('blocks', HTMLDivElement);
   const ids = new Set(workspace.blocks.map(block => block.id));
   for (const container of parent.querySelectorAll<HTMLElement>('.block')) {
-    if (!ids.has(container.dataset.id ?? '')) { observer.unobserve(container); visibleBlocks.delete(container.dataset.id ?? ''); container.remove(); }
+    if (!ids.has(container.dataset.id ?? '')) {
+      const id = container.dataset.id ?? ''; notebookEditors.get(id)?.destroy(); notebookEditors.delete(id); conflictPreviews.get(id)?.destroy(); conflictPreviews.delete(id);
+      observer.unobserve(container); visibleBlocks.delete(id); container.remove();
+    }
   }
   for (const [index, block] of workspace.blocks.entries()) {
     let container = blockElement(block.id);
@@ -277,11 +403,11 @@ function renderBlocks(workspace: Workspace): void {
       article.className = 'block'; article.dataset.id = block.id; article.dataset.kind = block.kind;
       article.setAttribute('aria-label', `${kind.name}: ${block.title || 'Untitled'}`);
       article.innerHTML = `<div class="block-top"><span class="block-type"><span class="symbol" aria-hidden="true">${kind.symbol}</span><span class="block-type-label">${kind.name}</span><span class="block-number">${String(index + 1).padStart(2, '0')}</span></span><button class="icon-button block-delete" aria-label="Remove ${escape(block.title || kind.name)}" title="Remove this thought">×</button></div>
-        <div class="block-body"><input class="block-title" aria-label="${escape(block.id)} title" maxlength="160" placeholder="Untitled ${kind.name.toLowerCase()}" value="${escape(draft.title)}"><textarea class="block-content" aria-label="${escape(block.id)} content" spellcheck="false" maxlength="40000" rows="2" placeholder="${kind.placeholder}">${escape(draft.content)}</textarea></div>
+        <div class="block-body"><input class="block-title" aria-label="${escape(block.id)} title" maxlength="160" placeholder="Untitled ${kind.name.toLowerCase()}" value="${escape(draft.title)}"><div class="block-mathematics"></div></div>
         <div id="python-editor-${escape(block.id)}" class="python-editor-wrap"><div class="python-cell-heading"><span class="python-cell-label">Python · shared Jupyter kernel</span><button class="button secondary run-cell" aria-label="Run ${escape(block.title || block.id)} Python cell">Run cell <span aria-hidden="true">↵</span></button></div><textarea class="python-editor" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="40000" rows="3" aria-label="${escape(block.id)} Python source" placeholder="# Explore a calculation, model, or plot…">${escape(draft.python)}</textarea><span class="python-shortcut">Shift+Enter to run · Tab to indent</span><div class="python-result" aria-live="polite"></div></div>
         <div id="lean-editor-${escape(block.id)}" class="lean-editor-wrap" ${expanded.has(block.id) ? '' : 'hidden'}><p class="lean-editor-label">Lean declarations · checked when you choose Check in Lean.</p><textarea class="lean-editor" spellcheck="false" maxlength="40000" rows="3" aria-label="${escape(block.id)} Lean source" placeholder="Lean declarations…">${escape(draft.lean)}</textarea></div>
         <div class="block-footer"><span class="conversion-status" data-conversion="${escape(block.id)}">Open to interpretation</span><div class="block-tools"><button class="block-python" aria-controls="python-editor-${escape(block.id)}">Python source</button><button class="block-lean" aria-expanded="${expanded.has(block.id)}" aria-controls="lean-editor-${escape(block.id)}">${expanded.has(block.id) ? 'Hide source' : 'Lean source'}</button></div></div>`;
-      if (container) { observer.unobserve(container); container.replaceWith(article); }
+      if (container) { notebookEditors.get(block.id)?.destroy(); notebookEditors.delete(block.id); conflictPreviews.get(block.id)?.destroy(); conflictPreviews.delete(block.id); observer.unobserve(container); container.replaceWith(article); }
       container = article; wireBlock(block, container);
     }
     const sibling = parent.children[index];
@@ -289,6 +415,7 @@ function renderBlocks(workspace: Workspace): void {
     const number = container.querySelector<HTMLElement>('.block-number'); if (number) number.textContent = String(index + 1).padStart(2, '0');
     container.setAttribute('aria-label', `${kinds[block.kind].name}: ${block.title || 'Untitled'}`);
     const view = draftValues(block, drafts.get(block.id));
+    notebookEditors.get(block.id)?.setValue(view.content);
     for (const [selector, key] of [['.block-title', 'title'], ['.block-content', 'content'], ['.lean-editor', 'lean'], ['.python-editor', 'python']] as const) {
       const field = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector);
       if (field && field.value !== view[key]) field.value = view[key];
@@ -301,18 +428,107 @@ function renderBlocks(workspace: Workspace): void {
     if (runButton) { runButton.disabled = pythonPending || current?.jupyter.status === 'busy' || !view.python.trim(); runButton.textContent = current?.jupyter.runningId === block.id ? 'Running…' : 'Run cell ↵'; }
     const output = container.querySelector<HTMLElement>('.python-result');
     if (output) renderPythonResult(output, block, current?.jupyter.results.find(result => result.id === block.id));
+    renderBlockConflict(block, container);
   }
+  const pendingFormal = pendingFormalBlocks(workspace);
   for (const conversion of current?.conversions ?? []) {
     const container = blockElement(conversion.id);
     const label = container?.querySelector<HTMLElement>('[data-conversion]');
     if (label) {
       label.className = `conversion-status ${conversion.status}`;
-      label.textContent = conversion.status === 'generated' ? '↳ Converted to Lean' : conversion.status === 'attached' ? 'Lean attached · ready to check' : (workspace.blocks.find(block => block.id === conversion.id)?.python?.trim() || workspace.blocks.find(block => block.id === conversion.id)?.kind === 'python') ? 'Python · ready to explore' : 'Open to interpretation';
-      label.title = conversion.reason;
+      label.textContent = pendingFormal.has(conversion.id) ? 'Unsaved formal changes · not checked' : conversion.correspondence === 'stale' ? 'Mathematics changed · formalization needs review' : conversion.correspondence === 'unreviewed' ? 'Lean attached · correspondence unreviewed' : conversion.status === 'generated' ? '↳ Converted to Lean' : conversion.status === 'attached' ? 'Lean attached · author-linked to this mathematics' : (workspace.blocks.find(block => block.id === conversion.id)?.python?.trim() || workspace.blocks.find(block => block.id === conversion.id)?.kind === 'python') ? 'Python · ready to explore' : 'Draft mathematics';
+      label.title = `${conversion.reason} ${conversion.correspondenceReason}`;
+      label.dataset.correspondence = pendingFormal.has(conversion.id) ? 'stale' : conversion.correspondence;
     }
     if (container) container.dataset.formal = String(conversion.status !== 'unformalized');
   }
   requestAnimationFrame(sizeEditors);
+}
+function renderProposals(workspace: Workspace): void {
+  let tray = document.getElementById('proposal-tray');
+  const proposals = workspace.proposals ?? [], pending = proposals.filter(proposal => proposal.status === 'pending');
+  for (const [id, patch] of proposalPatches) {
+    const proposal = proposals.find(proposal => proposal.id === id);
+    if (proposal?.status === 'pending' || resolvingProposals.has(id)) continue;
+    const target = workspace.blocks.find(block => block.id === proposal?.blockId);
+    const matchesAccepted = proposal?.status === 'accepted' && target && (Object.keys(patch) as (keyof BlockPatch)[]).every(field => (target[field] ?? '') === patch[field]);
+    if (!matchesAccepted) {
+      const revision = { kind: 'text' as Block['kind'], title: `Recovered revision ${id}`, content: '', lean: '', python: '', ...proposal?.base, ...proposal?.patch, ...patch };
+      let recoveryId = `${id.slice(0, 58)}-revision`, suffix = 2;
+      while (recoveries.has(recoveryId)) recoveryId = `${id.slice(0, 54)}-revision-${suffix++}`;
+      recoveries.set(recoveryId, { id: recoveryId, kind: revision.kind, title: revision.title, content: revision.content, lean: revision.lean, python: revision.python ?? '' });
+      notify('Your edited proposal was resolved elsewhere. Its local revision is available in recovered drafts.');
+    }
+    proposalPatches.delete(id);
+  }
+  if (!tray && !proposals.length) return;
+  if (!tray) {
+    tray = document.createElement('section'); tray.id = 'proposal-tray'; tray.setAttribute('aria-label', 'Proposed revisions');
+    tray.innerHTML = '<div class="proposal-heading"><div><div class="eyebrow">FROM YOUR CLI COLLABORATORS</div><h2>Proposed revisions</h2></div><span class="proposal-count"></span></div><div class="proposal-pending"></div><details class="proposal-history"><summary>Revision history</summary><div></div></details>';
+    element('blocks', HTMLDivElement).before(tray);
+  }
+  tray.querySelector('.proposal-count')!.textContent = `${pending.length} to review`;
+  const parent = tray.querySelector<HTMLElement>('.proposal-pending')!, ids = new Set(pending.map(proposal => proposal.id));
+  for (const article of parent.querySelectorAll<HTMLElement>('.proposal')) {
+    const id = article.dataset.proposalId ?? '';
+    if (!ids.has(id)) { const editors = proposalEditors.get(id); editors?.editor.destroy(); editors?.baseEditor.destroy(); proposalEditors.delete(id); article.remove(); }
+  }
+  const contexts = formalizationContexts(workspace.blocks);
+  for (const proposal of pending) {
+    let article = [...parent.querySelectorAll<HTMLElement>('.proposal')].find(item => item.dataset.proposalId === proposal.id);
+    if (!article) {
+      article = document.createElement('article'); article.className = 'proposal'; article.dataset.proposalId = proposal.id;
+      article.innerHTML = '<div class="proposal-title"></div><p class="proposal-explanation"></p><p class="proposal-state" role="status"></p><details class="proposal-original"><summary>Original mathematics</summary><div></div></details><div class="proposal-revision-label">Your editable revision</div><div class="proposal-mathematics"></div><div class="proposal-fields"></div><div class="proposal-actions"><button type="button" class="button primary proposal-accept">Accept revision</button><button type="button" class="button secondary proposal-reject">Reject</button></div>';
+      article.querySelector('.proposal-title')!.textContent = proposal.base.title || kinds[proposal.base.kind].name;
+      article.querySelector('.proposal-explanation')!.textContent = proposal.explanation;
+      const patch: BlockPatch = { ...proposal.patch, ...proposalPatches.get(proposal.id) };
+      const baseEditor = new NotebookEditor(article.querySelector<HTMLElement>('.proposal-original > div')!, { label: `${proposal.id} original`, value: proposal.base.content, onChange: () => {} });
+      baseEditor.editor.setEditable(false); baseEditor.host.querySelector<HTMLElement>('.math-toolbar')!.hidden = true;
+      const editor = new NotebookEditor(article.querySelector<HTMLElement>('.proposal-mathematics')!, { label: `${proposal.id} revision`, value: patch.content ?? proposal.base.content, onChange: value => { patch.content = value; proposalPatches.set(proposal.id, { ...patch }); updateSaveState(); } });
+      proposalEditors.set(proposal.id, { editor, baseEditor, patch });
+      const fields = article.querySelector<HTMLElement>('.proposal-fields')!;
+      for (const field of ['title', 'kind', 'lean', 'python'] as const) {
+        if (patch[field] === undefined) continue;
+        const label = document.createElement('label'); label.className = 'field-label'; label.textContent = field === 'lean' ? 'Proposed Lean source' : field === 'python' ? 'Proposed Python source' : `Proposed ${field}`;
+        let input: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+        if (field === 'kind') { input = document.createElement('select'); for (const kind of Object.keys(kinds)) { const option = document.createElement('option'); option.value = kind; option.textContent = kinds[kind as Block['kind']].name; input.append(option); } }
+        else if (field === 'title') { input = document.createElement('input'); input.maxLength = 160; }
+        else { input = document.createElement('textarea'); input.rows = 4; input.maxLength = 40_000; input.spellcheck = false; }
+        input.value = patch[field]!; input.setAttribute('aria-label', `${proposal.id} proposed ${field}`);
+        input.addEventListener('input', () => { if (field === 'kind') patch.kind = input.value as Block['kind']; else patch[field] = input.value; proposalPatches.set(proposal.id, { ...patch }); render(); updateSaveState(); });
+        label.append(input); fields.append(label);
+      }
+      article.querySelector('.proposal-accept')!.addEventListener('click', () => resolveProposal(proposal, true));
+      article.querySelector('.proposal-reject')!.addEventListener('click', () => resolveProposal(proposal, false));
+      parent.append(article);
+    }
+    const index = workspace.blocks.findIndex(block => block.id === proposal.blockId), target = workspace.blocks[index];
+    const editedPatch = proposalEditors.get(proposal.id)?.patch ?? proposal.patch;
+    const stale = !target || !sameBlock(target, proposal.base) || (Boolean(editedPatch.lean?.trim()) && contexts[index] !== proposal.contextHash);
+    article.dataset.stale = String(stale);
+    article.querySelector('.proposal-state')!.textContent = stale ? 'The target or its context changed. Ask your CLI collaborator for a revision based on the latest mathematics.' : 'Edit this revision, then accept it to update the original block.';
+    article.querySelector<HTMLButtonElement>('.proposal-accept')!.disabled = stale;
+  }
+  const history = tray.querySelector<HTMLElement>('.proposal-history > div')!; history.replaceChildren();
+  for (const proposal of proposals.filter(proposal => proposal.status !== 'pending').reverse()) {
+    const row = document.createElement('p'); row.textContent = `${proposal.status === 'accepted' ? 'Accepted' : 'Rejected'} · ${proposal.base.title || proposal.blockId} · ${proposal.explanation}`; history.append(row);
+  }
+  tray.querySelector<HTMLElement>('.proposal-history')!.hidden = !history.childElementCount;
+  tray.hidden = !proposals.length;
+}
+function resolveProposal(proposal: Proposal, accept: boolean): void {
+  const editors = proposalEditors.get(proposal.id);
+  if (!editors) return;
+  if (resolvingProposals.has(proposal.id)) return;
+  resolvingProposals.add(proposal.id);
+  void (async () => {
+    try {
+      if (accept) await flushEdits();
+      await requestAction(accept ? { type: 'accept', id: proposal.id, patch: { ...editors.patch } } : { type: 'reject', id: proposal.id });
+      proposalPatches.delete(proposal.id); updateSaveState(); notify(accept ? 'Revision accepted into the original block.' : 'Revision rejected.');
+    } catch { /* The retained revision and conflict message remain available. */ }
+    finally { resolvingProposals.delete(proposal.id); render(); updateSaveState(); }
+  })();
 }
 function renderRecoveries(): void {
   let tray = document.getElementById('draft-recoveries');
@@ -330,13 +546,13 @@ function renderRecoveries(): void {
     let article = [...tray.querySelectorAll<HTMLElement>('[data-recovery-id]')].find(item => item.dataset.recoveryId === id);
     if (!article) {
       article = document.createElement('article'); article.className = 'block'; article.dataset.recoveryId = id;
-      article.innerHTML = '<div class="block-top"><strong>Removed elsewhere · unsaved draft</strong></div><div class="block-body"><input class="block-title" readonly aria-label="Recovered draft title"><textarea class="block-content" readonly rows="2" aria-label="Recovered draft text"></textarea><textarea class="lean-editor" readonly rows="3" aria-label="Recovered draft Lean source"></textarea><textarea class="python-editor" readonly rows="3" aria-label="Recovered draft Python source"></textarea></div><div class="block-footer"><span>Stored only in this window. Restore or discard when ready.</span><button class="button secondary recovery-restore">Restore as new block</button><button class="button secondary recovery-discard">Discard draft</button></div>';
+      article.innerHTML = '<div class="block-top"><strong>Removed elsewhere · unsaved draft</strong></div><div class="block-body"><input class="block-title" readonly aria-label="Recovered draft title"><textarea class="block-content" readonly rows="2" aria-label="Recovered draft text"></textarea><textarea class="lean-editor" readonly rows="3" aria-label="Recovered draft Lean source"></textarea><textarea class="python-editor" readonly rows="3" aria-label="Recovered draft Python source"></textarea></div><div class="block-footer"><span>Retained in this browser. Restore or discard when ready.</span><button class="button secondary recovery-restore">Restore as new block</button><button class="button secondary recovery-discard">Discard draft</button></div>';
       const restore = article.querySelector<HTMLButtonElement>('.recovery-restore');
       const discard = article.querySelector<HTMLButtonElement>('.recovery-discard');
       restore?.addEventListener('click', () => {
         const recovery = recoveries.get(id); if (!recovery || !restore) return;
         restore.disabled = true; if (discard) discard.disabled = true;
-        void requestAction({ type: 'add', kind: recovery.kind, title: recovery.title, content: recovery.content, lean: recovery.lean, python: recovery.python }).then(() => {
+        void requestAction({ type: 'add', kind: recovery.kind, title: recovery.title, content: recovery.content, lean: recovery.lean, python: recovery.python, linkLean: false }).then(() => {
           if (recoveries.get(id) === recovery) recoveries.delete(id);
           render(); updateSaveState(); notify('Draft restored as a new block.');
         }).catch(() => {}).finally(() => { restore.disabled = false; if (discard) discard.disabled = false; });
@@ -493,25 +709,28 @@ function render(): void {
   element('empty-state', HTMLDivElement).hidden = workspace.blocks.length > 0;
   button('append-block').hidden = workspace.blocks.length === 0;
   renderBlocks(workspace);
+  renderProposals(workspace);
   renderRecoveries();
   renderOutline(workspace);
+  renderTitleConflict();
   renderJupyter();
   const count = conversions.filter(item => item.status !== 'unformalized').length;
   optionalText('thought-count', String(workspace.blocks.length)); optionalText('formal-count', String(count));
   optionalText('notebook-caption', workspace.blocks.length ? `${workspace.blocks.length} ${workspace.blocks.length === 1 ? 'thought' : 'thoughts'} in progress · every idea has room to grow.` : 'An open page. A little room for possibility.');
   document.body.dataset.empty = String(workspace.blocks.length === 0);
-  const pendingFormal = hasFormalEdits(drafts);
-  const displayStatus = pendingFormal ? 'idle' : proof.status;
+  const pendingFormal = hasFormalEdits(drafts) || pendingFormalBlocks(workspace).size > 0;
+  const needsReview = conversions.some(item => item.correspondence === 'stale' || item.correspondence === 'unreviewed');
+  const displayStatus = pendingFormal || needsReview ? 'idle' : proof.status;
   const statuses: Record<Proof['status'], string> = { idle: count ? 'Ready for a Lean check' : 'Ready when you are', checking: 'Lean is checking…', verified: `✓ ${count} ${count === 1 ? 'block' : 'blocks'} checked in Lean`, failed: 'Lean found an issue', unavailable: 'Lean checker unavailable' };
-  const summary = pendingFormal ? 'Unsaved formal edits · not checked' : `${statuses[proof.status]}${recoveries.size ? ' · recovered drafts excluded' : ''}`;
+  const summary = pendingFormal ? 'Unsaved formal edits · not checked' : needsReview ? `${proof.status === 'verified' ? 'Lean source checked' : statuses[proof.status]} · mathematical correspondence needs review` : `${statuses[proof.status]}${recoveries.size ? ' · recovered drafts excluded' : ''}`;
   text('proof-summary', summary); element('proof-summary', HTMLDivElement).className = `proof-summary ${displayStatus}`;
-  element('proof-summary', HTMLDivElement).dataset.state = pendingFormal ? 'stale' : proof.status;
-  element('lean-status', HTMLElement).dataset.state = pendingFormal ? 'stale' : proof.status;
+  element('proof-summary', HTMLDivElement).dataset.state = pendingFormal || needsReview ? 'stale' : proof.status;
+  element('lean-status', HTMLElement).dataset.state = pendingFormal || needsReview ? 'stale' : proof.status;
   element('lean-view', HTMLElement).setAttribute('aria-busy', String(checkPending || proof.status === 'checking'));
   text('lean-status', pendingFormal ? `Unsaved edits are excluded from this saved source · revision ${proof.revision}` : count ? `${summary} · revision ${proof.revision}${proof.version ? ` · ${proof.version}` : ''}` : `There’s nothing formalized to check yet.${recoveries.size ? ' Recovered drafts are excluded.' : ''}`);
   const source = element('lean-source', HTMLElement);
   if (source.dataset.revision !== String(workspace.revision)) { source.innerHTML = highlight(current.leanSource); source.dataset.revision = String(workspace.revision); }
-  element('conversion-list', HTMLDivElement).innerHTML = conversions.map(item => { const block = workspace.blocks.find(candidate => candidate.id === item.id); return `<div class="conversion-item"><strong>${escape(block?.title || (block ? kinds[block.kind].name : item.id))}</strong><span>${escape(item.reason)}</span></div>`; }).join('');
+  element('conversion-list', HTMLDivElement).innerHTML = conversions.map(item => { const block = workspace.blocks.find(candidate => candidate.id === item.id); return `<div class="conversion-item"><strong>${escape(block?.title || (block ? kinds[block.kind].name : item.id))}</strong><span>${escape(item.reason)} ${escape(item.correspondenceReason)}</span></div>`; }).join('');
   const diagnostics = proof.diagnostics || (proof.status === 'verified' ? `Lean accepted the formalized declarations in ${Math.round(proof.durationMs)} ms.` : 'No compiler output yet.');
   text('lean-diagnostics', pendingFormal ? `Unsaved formal edits have not been checked.\nLast saved revision ${proof.revision}:\n${diagnostics}` : diagnostics);
   element('diagnostics', HTMLDetailsElement).open = proof.status === 'failed' || proof.status === 'unavailable';
@@ -555,7 +774,7 @@ element('add-form', HTMLFormElement).addEventListener('submit', event => {
   element('add-form', HTMLFormElement).setAttribute('aria-busy', 'true');
   void requestAction({ type: 'add', kind: chosen, title: element('new-title', HTMLInputElement).value }).then(() => {
     element('add-dialog', HTMLDialogElement).close(); switchTab('notebook');
-    const last = current?.workspace.blocks.at(-1); if (last) blockElement(last.id)?.querySelector<HTMLTextAreaElement>(chosen === 'python' ? '.python-editor' : '.block-content')?.focus();
+    const last = current?.workspace.blocks.at(-1); if (last) { if (chosen === 'python') blockElement(last.id)?.querySelector<HTMLTextAreaElement>('.python-editor')?.focus(); else notebookEditors.get(last.id)?.focus(); }
   }).catch(() => {}).finally(() => { if (submit) submit.disabled = false; element('add-form', HTMLFormElement).setAttribute('aria-busy', 'false'); });
 });
 for (const id of ['cli-help', 'mobile-cli']) button(id).addEventListener('click', () => element('cli-dialog', HTMLDialogElement).showModal());
@@ -566,6 +785,7 @@ element('project-title', HTMLTextAreaElement).addEventListener('input', event =>
     const selection = field.selectionStart;
     field.value = field.value.replace(/[\r\n]/g, ' '); field.setSelectionRange(selection, selection);
   }
+  if (!titleDirty) titleBase = current?.workspace.title;
   titleDirty = true; titleFailed = false; updateSaveState(); autosize(field);
 });
 element('project-title', HTMLTextAreaElement).addEventListener('keydown', event => {
@@ -606,12 +826,38 @@ for (const dialog of document.querySelectorAll<HTMLDialogElement>('dialog')) dia
   if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) dialog.close();
 });
 window.addEventListener('resize', sizeEditors);
-switchTab('notebook'); saveState('saved'); void inspectPython();
-const events = new EventSource('/api/events');
-events.onmessage = event => {
-  try { receive(JSON.parse(event.data)); text('connection-text', 'Live · synced locally'); element('connection-dot', HTMLElement).classList.remove('offline'); }
-  catch (error) { notify(error instanceof Error ? error.message : 'Could not read the update.', true); }
-};
-events.onerror = () => { text('connection-text', 'Reconnecting…'); element('connection-dot', HTMLElement).classList.add('offline'); };
-window.addEventListener('pagehide', () => { events.close(); observer.disconnect(); for (const timer of timers.values()) clearTimeout(timer); });
+switchTab('notebook'); saveState('saved');
+let events: EventSource | undefined;
+async function connectWorkspace(): Promise<void> {
+  try {
+    const response = await fetch('/api/health', { signal: AbortSignal.timeout(10_000) });
+    const health: unknown = await response.json();
+    if (!response.ok || typeof health !== 'object' || health === null || !('dataDirectory' in health) || typeof health.dataDirectory !== 'string') throw new Error('Could not identify the workspace for draft recovery.');
+    const key = `lemma:drafts:${health.dataDirectory}`;
+    const recovered = parseLocalDrafts(localStorage.getItem(key));
+    for (const [id, draft] of recovered.drafts) drafts.set(id, draft);
+    for (const [id, draft] of recovered.recoveries) recoveries.set(id, draft);
+    for (const [id, patch] of recovered.proposalPatches) proposalPatches.set(id, patch);
+    if (recovered.title) { element('project-title', HTMLTextAreaElement).value = recovered.title.value; titleBase = recovered.title.base; titleDirty = true; }
+    storageKey = key;
+  } catch (error) { notify(error instanceof Error ? `${error.message} Saved notebook content is still available.` : 'Draft recovery is unavailable in this browser.', true); }
+  let first = true;
+  events = new EventSource('/api/events');
+  events.onmessage = event => {
+    try {
+      receive(JSON.parse(event.data)); text('connection-text', 'Live · synced locally'); element('connection-dot', HTMLElement).classList.remove('offline');
+      if (first) { first = false; for (const id of drafts.keys()) timers.set(id, setTimeout(() => { void saveBlock(id); }, 850)); if (titleDirty) void saveTitle(); }
+    } catch (error) { notify(error instanceof Error ? error.message : 'Could not read the update.', true); }
+  };
+  events.onerror = () => { text('connection-text', 'Reconnecting…'); element('connection-dot', HTMLElement).classList.add('offline'); };
+  void inspectPython();
+}
+void connectWorkspace();
+window.addEventListener('pagehide', event => {
+  persistDrafts(); events?.close(); observer.disconnect(); for (const timer of timers.values()) clearTimeout(timer);
+  if (event.persisted) return;
+  for (const editor of notebookEditors.values()) editor.destroy(); for (const editor of conflictPreviews.values()) editor.destroy();
+  for (const { editor, baseEditor } of proposalEditors.values()) { editor.destroy(); baseEditor.destroy(); }
+});
+window.addEventListener('pageshow', event => { if (event.persisted) { for (const container of document.querySelectorAll('.block[data-id]')) observer.observe(container); void connectWorkspace(); } });
 window.addEventListener('beforeunload', event => { if (drafts.size || recoveries.size || titleDirty) event.preventDefault(); });

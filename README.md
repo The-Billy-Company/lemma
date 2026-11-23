@@ -2,6 +2,8 @@
 
 A local Tauri workspace for working through mathematics together with prose, Jupyter/Python, and Lean. Start with a blank page. Add notes, definitions, theorems, examples, and Python cells in the app or through the CLI. Both views share source, execution results, and a live Jupyter kernel.
 
+See [Writing mathematics with an external agent](docs/authoring.md) for the visual equation editor, shared Markdown and LaTeX, reviewable suggestions, and the relationship between mathematics, Lean, and programs.
+
 ## Install
 
 On macOS, one installation adds both the global `lemma` command and `~/Applications/Lemma.app`. Use Node.js 24 or newer, Rust, and macOS developer tools for the initial build:
@@ -54,7 +56,7 @@ lemma get a-claim --json
 lemma set a-claim --content-file claim.txt --if-revision 12 --json
 ```
 
-If someone changes the workspace first, the write returns a conflict without applying it. Read the current state, reconcile the changes, and submit against the new revision. This explicit precondition covers the whole workspace, including edits to other blocks and ordering. Omitting it preserves the existing unconditional-write behavior.
+If someone changes the workspace first, the write returns a conflict without applying it. Read the current state, reconcile the changes, and submit against the new revision. This explicit precondition covers the whole workspace, including edits to other blocks and ordering. Commands may also protect conflicting edits to the same fields automatically.
 
 Successful JSON mutations print one state envelope, with the resulting `workspace.revision` and assigned block IDs in `workspace.blocks`. `compile --json` prints the final checked state once. Inspect `proof.status` before treating output as successful verification. JSON errors go to stderr as an object containing `error` and `code`; HTTP errors also include `status`. Conflicts exit with status 2; revision conflicts additionally include `expectedRevision` and `currentRevision`. Other failures exit with status 1. A failed Lean check still prints its state and diagnostics to stdout, so the submitted work remains inspectable. If a command loses its connection after submission, inspect the live workspace before retrying; the write may already have committed.
 

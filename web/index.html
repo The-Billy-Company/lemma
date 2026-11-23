@@ -7,6 +7,7 @@
   <meta name="description" content="A shared place to think through mathematics.">
   <title>Lemma — Untitled</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/app.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body data-empty="true" data-view="notebook">
@@ -95,9 +96,11 @@
     <button class="button primary full-width" type="submit">Add to the notebook<svg class="icon" aria-hidden="true"><use href="#icon-arrow"/></svg></button><p class="dialog-footnote">It doesn’t have to be finished to belong here.</p>
   </form></dialog>
   <dialog id="cli-dialog" aria-labelledby="cli-dialog-title"><div class="dialog-heading"><div><div class="eyebrow">THE SAME NOTEBOOK, LIVE</div><h2 id="cli-dialog-title">Think from either side.</h2></div><button id="close-cli" class="icon-button" aria-label="Close command line help">×</button></div><p>You and your agent share this workspace. Run the installed Lemma CLI from any directory; changes appear here immediately.</p><pre class="cli-example">lemma --version
-lemma status
+lemma status --json
 lemma title "A new question"
 lemma add text "A first thought" --content "..."
+lemma get a-first-thought --json
+lemma propose a-first-thought --content-file revision.md --explanation "Explain the mathematical change"
 lemma run calculation.py
 lemma python --all --json
 lemma lean --check</pre><p class="dialog-note">Add structure as the mathematics calls for it.</p></dialog>

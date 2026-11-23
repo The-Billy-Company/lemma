@@ -4,7 +4,9 @@
   "description": "A shared mathematical workspace for your desktop and command line",
   "private": true,
   "type": "module",
-  "bin": { "lemma": "bin/lemma.mjs" },
+  "bin": {
+    "lemma": "bin/lemma.mjs"
+  },
   "files": [
     "bin/lemma.mjs",
     "tools/postinstall.mjs",
@@ -35,8 +37,23 @@
     "start": "node --disable-warning=ExperimentalWarning src/server.ts",
     "desktop": "node tools/desktop.mjs",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node --test --test-concurrency=2 src/*.test.ts"
+    "test": "node --test --test-concurrency=2 src/*.test.ts",
+    "test:e2e": "npm run build && node --test tools/editor.e2e.mjs"
   },
-  "devDependencies": { "typescript": "6.0.2", "@types/node": "26.6.6" },
-  "engines": { "node": ">=24" }
+  "devDependencies": {
+    "@tiptap/core": "3.35.0",
+    "@tiptap/extension-mathematics": "3.35.0",
+    "@tiptap/markdown": "3.35.0",
+    "@tiptap/pm": "3.35.0",
+    "@tiptap/starter-kit": "3.35.0",
+    "@types/node": "26.6.6",
+    "esbuild": "0.28.2",
+    "katex": "0.18.10",
+    "mathlive": "0.111.4",
+    "playwright": "1.65.1",
+    "typescript": "6.0.2"
+  },
+  "engines": {
+    "node": ">=24"
+  }
 }

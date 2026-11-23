@@ -18,6 +18,9 @@ Usage: lemma <command>
   watch [options]                     Follow workspace and proof updates
   add <kind> [title] [options]         Add a mathematical block
   set <id> [options]                   Edit a block
+  propose <id> [options]              Suggest an edit for review in the app
+  accept <proposal-id> [options]      Accept a suggestion on its original block
+  reject <proposal-id>                Reject a suggestion
   remove <id>                         Remove a block
   move <id> --before <id> | --last     Reorder blocks and Lean declarations
   title <text>                        Rename the workspace
@@ -36,7 +39,9 @@ Kinds: text, definition, theorem, example, python
 Options: --content <text> | --content-file <path>
          --lean <source> | --lean-file <path>
          --python <source> | --python-file <path>
-Set also accepts --title <text> and --kind <kind>.
+Set and propose also accept --title <text> and --kind <kind>.
+Propose requires --explanation <text>. Suggestions do not change the notebook
+until accepted. Set --rebind-lean records a reviewed correspondence to its math.
 Use - as a file path to read stdin (one source per command).
 Mutations accept --json and --if-revision <number>.
 lean accepts --json; lean --check also accepts --if-revision <number>.
@@ -135,6 +140,10 @@ function revision(value: string, label: string): number {
 function revisionOption(args: Arguments): { ifRevision?: number } {
   const value = args.options.get('if-revision');
   return value === undefined ? {} : { ifRevision: revision(value, '--if-revision') };
+}
+function assertSnapshotRevision(args: Arguments, workspace: Workspace): void {
+  const expected = revisionOption(args).ifRevision;
+  if (expected !== undefined && expected !== workspace.revision) throw new CliError(`Workspace revision changed: expected ${expected}, current ${workspace.revision}. Read the current workspace before editing again.`, 'revision_conflict', { status: 409, expectedRevision: expected, currentRevision: workspace.revision });
 }
 async function send(action: Action, args: Arguments, added = false, quiet = false): Promise<Workspace> {
   const { workspace, envelope } = stateFrom(await request('/api/action', parseAction({ ...action, ...revisionOption(args), actor: 'cli' })));
@@ -330,6 +339,7 @@ async function main(): Promise<void> {
       else {
         console.log(`${workspace.title}\nRevision ${workspace.revision} · ${workspace.blocks.length} blocks`);
         for (const block of workspace.blocks) console.log(`${block.id.padEnd(24)} ${block.kind} · ${block.title || 'Untitled'}${block.lean.trim() ? ' · Lean source' : ''}${block.python?.trim() ? ' · Python source' : ''}`);
+        for (const proposal of workspace.proposals ?? []) console.log(`${proposal.id.padEnd(24)} ${proposal.status} · ${proposal.blockId} · ${proposal.explanation}`);
       }
       return;
     }
@@ -364,8 +374,40 @@ async function main(): Promise<void> {
       await send(action, parsed, true); return;
     }
     case 'set': {
+      const parsed = argumentsFor(args, ['title', 'kind', 'content', 'content-file', 'lean', 'lean-file', 'python', 'python-file', 'if-revision'], ['json', 'rebind-lean']); requireCount(parsed, 1);
+      const patch = await blockFields(parsed);
+      const { workspace } = stateFrom(await request('/api/state'));
+      assertSnapshotRevision(parsed, workspace);
+      const id = positional(parsed, 0), block = workspace.blocks.find(candidate => candidate.id === id);
+      if (!block) throw new CliError(`Unknown block: ${id}.`, 'not_found', { status: 404 });
+      if (parsed.flags.has('rebind-lean')) {
+        if (!block.lean.trim() && !patch.lean?.trim()) throw new Error('Attach Lean source before recording its correspondence.');
+        patch.lean ??= block.lean;
+      }
+      const expected: BlockPatch = {};
+      for (const field of ['kind', 'title', 'content', 'lean', 'python'] as const) if (field in patch) Object.assign(expected, { [field]: block[field] ?? '' });
+      // Attaching Lean records its intended context, so guard that whole snapshot.
+      await send({ type: 'update', id, patch, ...(Object.keys(expected).length ? { expected } : {}), ...('lean' in patch ? { ifRevision: workspace.revision } : {}) }, parsed); return;
+    }
+    case 'propose': {
+      const parsed = argumentsFor(args, ['title', 'kind', 'content', 'content-file', 'lean', 'lean-file', 'python', 'python-file', 'if-revision', 'explanation'], ['json']); requireCount(parsed, 1);
+      const explanation = parsed.options.get('explanation');
+      if (!explanation?.trim()) throw new Error('Propose requires --explanation <text> so the reviewer can assess the change.');
+      const patch = await blockFields(parsed);
+      const { workspace } = stateFrom(await request('/api/state'));
+      assertSnapshotRevision(parsed, workspace);
+      const id = positional(parsed, 0), base = workspace.blocks.find(block => block.id === id);
+      if (!base) throw new CliError(`Unknown block: ${id}.`, 'not_found', { status: 404 });
+      await send({ type: 'propose', id, base, patch, explanation, ifRevision: workspace.revision }, parsed); return;
+    }
+    case 'accept': {
       const parsed = argumentsFor(args, ['title', 'kind', 'content', 'content-file', 'lean', 'lean-file', 'python', 'python-file', 'if-revision'], ['json']); requireCount(parsed, 1);
-      await send({ type: 'update', id: positional(parsed, 0), patch: await blockFields(parsed) }, parsed); return;
+      const patch = await blockFields(parsed);
+      await send({ type: 'accept', id: positional(parsed, 0), ...(Object.keys(patch).length ? { patch } : {}) }, parsed); return;
+    }
+    case 'reject': {
+      const parsed = argumentsFor(args, ['if-revision'], ['json']); requireCount(parsed, 1);
+      await send({ type: 'reject', id: positional(parsed, 0) }, parsed); return;
     }
     case 'remove': { const parsed = argumentsFor(args, ['if-revision'], ['json']); requireCount(parsed, 1); await send({ type: 'remove', id: positional(parsed, 0) }, parsed); return; }
     case 'move': {

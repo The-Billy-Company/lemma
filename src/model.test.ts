@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyAction, initialWorkspace, parseAction, parseCheckRequest, parseWorkspace, RevisionConflict } from './model.ts';
+import { formalizationCorrespondence } from './formalization.ts';
 
 test('new workspaces are blank and independent', () => {
   const first = initialWorkspace();
@@ -120,4 +121,24 @@ test('a failing batch leaves all original fields intact and rejects invalid tran
   assert.throws(() => parseAction({ type: 'batch', actions: [{ type: 'batch', actions: [{ type: 'reset' }] }] }), /Nested batches/);
   assert.throws(() => parseAction({ type: 'batch', actions: [{ type: 'reset', ifRevision: 0 }] }), /on the batch/);
   assert.throws(() => parseAction({ type: 'batch', actions: [{ type: 'add', kind: 'text' }, { type: 'update', id: 'text', patch: {} }] }), /at least one/);
+});
+
+test('batch formalizations bind against earlier committed steps and become stale when later steps change context', () => {
+  const linked = applyAction(initialWorkspace(), {
+    type: 'batch', ifRevision: 0,
+    actions: [
+      { type: 'add', kind: 'definition', title: 'Domain', content: 'Let n be a natural number.', lean: 'def domain := Nat' },
+      { type: 'add', kind: 'theorem', title: 'Identity', content: 'Every natural number equals itself.', lean: 'theorem identity (n : Nat) : n = n := rfl' },
+    ],
+  });
+  assert.equal(formalizationCorrespondence(linked.blocks[1]!, linked.blocks.slice(0, 1)).status, 'current');
+  const revised = applyAction(linked, {
+    type: 'batch', ifRevision: linked.revision,
+    actions: [
+      { type: 'update', id: 'identity', patch: { lean: linked.blocks[1]!.lean } },
+      { type: 'update', id: 'domain', patch: { content: 'Let n be an integer.' } },
+    ],
+  });
+  assert.equal(formalizationCorrespondence(revised.blocks[1]!, revised.blocks.slice(0, 1)).status, 'stale');
+  assert.equal(formalizationCorrespondence(linked.blocks[1]!, linked.blocks.slice(0, 1)).status, 'current');
 });

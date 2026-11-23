@@ -98,6 +98,9 @@ test('packed CLI installs globally and works outside the checkout without develo
   assert.equal((await lstat(installedPackage)).isSymbolicLink(), false, 'Exercise a real install under node_modules, where native TypeScript stripping is unsupported.');
   const packageRoot = await realpath(installedPackage);
   await assert.rejects(lstat(join(packageRoot, 'node_modules', 'typescript')), { code: 'ENOENT' });
+  for (const dependency of ['mathlive', 'esbuild', '@tiptap/core']) {
+    await assert.rejects(lstat(join(packageRoot, 'node_modules', dependency)), { code: 'ENOENT' });
+  }
   const manifest: unknown = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'));
   assert.ok(typeof manifest === 'object' && manifest !== null && 'version' in manifest && typeof manifest.version === 'string');
   const applicationPath = join(home, 'Applications', 'Lemma.app');
@@ -214,11 +217,20 @@ globalThis.fetch = async input => {
   server.stdout?.on('data', (chunk: Buffer) => { output += chunk.toString(); });
   server.stderr?.on('data', (chunk: Buffer) => { output += chunk.toString(); });
   await ready(server, url, () => output);
-  for (const asset of ['/', '/style.css', '/app.js', '/src/model.js']) {
+  for (const asset of ['/', '/style.css', '/app.js', '/app.css', '/src/model.js']) {
     const response = await fetch(`${url}${asset}`);
     const body = await response.text();
     assert.equal(response.status, 200, `Missing installed asset ${asset}: ${body}`);
     assert.ok(body.length > 0);
+  }
+  const editorStyles = await (await fetch(`${url}/app.css`)).text();
+  const emittedFont = /url\(["']?(\.\/assets\/katex\/[^"')]+\.woff2)["']?\)/.exec(editorStyles)?.[1];
+  assert.ok(emittedFont, 'The packed editor stylesheet must reference bundled KaTeX fonts.');
+  for (const font of [new URL(emittedFont, `${url}/app.css`).href, `${url}/assets/mathlive/fonts/KaTeX_Main-Regular.woff2`]) {
+    const response = await fetch(font);
+    assert.equal(response.status, 200, `The installed app must serve local mathematical fonts: ${font}`);
+    assert.equal(response.headers.get('content-type'), 'font/woff2');
+    assert.ok((await response.arrayBuffer()).byteLength > 1000);
   }
   const status = await cli(['status', '--json']);
   assert.equal(status.code, 0, status.stderr);

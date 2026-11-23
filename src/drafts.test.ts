@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Block } from './model.ts';
-import { acknowledgeDraft, draftValues, editDraft, hasFormalEdits, reconcileDrafts, type DraftField } from '../web/drafts.ts';
+import { acknowledgeDraft, draftConflicts, draftExpected, draftValues, editDraft, hasFormalEdits, rebaseDraft, reconcileDrafts, type DraftField } from '../web/drafts.ts';
 
 const block: Block = { id: 'claim', kind: 'theorem', title: 'Original title', content: 'Original prose', lean: 'Original source' };
 
@@ -68,4 +68,45 @@ test('Python drafts survive deletion, concurrent saves, and recovery independent
   const recovered = reconcileDrafts(new Map([[python.id, newer]]), []).recovered.get(python.id);
   assert.equal(recovered?.python, 'value = 3');
   assert.equal(recovered?.kind, 'python');
+});
+
+test('a same-field remote edit stays a conflict while typing and reconciling newer local changes', () => {
+  const first = editDraft(block, undefined, 'content', 'My first edit');
+  assert.deepEqual(draftExpected(first), { content: block.content });
+  const remote = { ...block, content: 'Agent edit', lean: 'Updated remote source' };
+  const reconciled = reconcileDrafts(new Map([[block.id, first]]), [remote]).active.get(block.id)!;
+  const newer = editDraft(remote, reconciled, 'content', 'My second edit');
+  assert.deepEqual(draftExpected(newer), { content: block.content });
+  assert.deepEqual(draftConflicts(remote, newer), ['content']);
+  assert.equal(draftValues(remote, newer).lean, remote.lean);
+  assert.deepEqual(draftConflicts({ ...remote, content: newer.patch.content! }, newer), []);
+  const rebased = rebaseDraft(remote, newer);
+  assert.deepEqual(draftExpected(rebased), { content: remote.content });
+  assert.deepEqual(draftConflicts(remote, rebased), []);
+  assert.equal(rebased.patch.content, newer.patch.content);
+});
+
+test('an acknowledged save advances only its own newer dirty field baseline', () => {
+  const first = editDraft(block, undefined, 'content', 'Submitted edit');
+  const newer = editDraft(block, first, 'content', 'Newer typing');
+  const alsoLean = editDraft(block, newer, 'lean', 'My source');
+  const current = { ...block, content: 'Submitted edit' };
+  const remaining = acknowledgeDraft(alsoLean, first.patch, current)!;
+  assert.deepEqual(draftExpected(remaining), { content: 'Submitted edit', lean: block.lean });
+  assert.deepEqual(draftConflicts(current, remaining), []);
+  const remoteAfterSave = { ...current, content: 'New remote edit after my save' };
+  const afterRemote = acknowledgeDraft(alsoLean, first.patch, remoteAfterSave)!;
+  assert.deepEqual(draftConflicts(remoteAfterSave, afterRemote), ['content']);
+  assert.equal(afterRemote.base?.content, 'Submitted edit');
+});
+
+test('legacy drafts without a baseline require review before replacing different server content', () => {
+  const legacy = { kind: block.kind, values: { title: block.title, content: 'Recovered local edit', lean: block.lean, python: '' }, patch: { content: 'Recovered local edit' } };
+  assert.deepEqual(draftConflicts(block, legacy), ['content']);
+  const continuing = editDraft(block, legacy, 'content', 'Continuing recovered work');
+  assert.equal(draftExpected(continuing).content, 'Recovered local edit');
+  assert.deepEqual(draftConflicts(block, continuing), ['content']);
+  const reviewed = rebaseDraft(block, continuing);
+  assert.deepEqual(draftConflicts(block, reviewed), []);
+  assert.equal(draftExpected(reviewed).content, block.content);
 });

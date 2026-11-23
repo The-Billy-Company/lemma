@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Block, Workspace } from './model.ts';
 import { leanProjectDirectory } from './runtime.ts';
+import { formalizationContexts, formalizationCorrespondence, type CorrespondenceStatus } from './formalization.ts';
 
 export interface LeanResult {
   status: 'verified' | 'failed' | 'unavailable';
@@ -33,6 +34,8 @@ export interface BlockConversion {
   status: 'generated' | 'attached' | 'unformalized';
   reason: string;
   source: string;
+  correspondence: CorrespondenceStatus | 'generated';
+  correspondenceReason: string;
 }
 
 export interface Compilation {
@@ -235,10 +238,14 @@ function safeComment(value: string): string {
   return value.replace(/[\r\n\u2028\u2029]/g, ' ').replaceAll('/-', '/ -').replaceAll('-/', '- /');
 }
 
-function convertBlock(block: Block): BlockConversion {
-  if (block.kind === 'python' && !block.lean.trim()) return { id: block.id, status: 'unformalized', reason: 'Python cell runs in the shared Jupyter kernel.', source: '' };
-  if (block.lean.trim()) return { id: block.id, status: 'attached', reason: 'Authored Lean source. Checked only when you explicitly run Check Lean.', source: block.lean.trim() };
-  if (block.kind !== 'theorem' && block.kind !== 'example') return { id: block.id, status: 'unformalized', reason: block.kind === 'text' ? 'Text remains part of your project without being treated as a formal claim.' : 'Attach Lean source to formalize this definition.', source: '' };
+function convertBlock(block: Block, preceding: readonly Block[], contextHash: string): BlockConversion {
+  const unformalized = (reason: string): BlockConversion => ({ id: block.id, status: 'unformalized', reason, source: '', correspondence: 'none', correspondenceReason: 'This block has no formal statement to compare with its mathematics.' });
+  if (block.kind === 'python' && !block.lean.trim()) return unformalized('Python cell runs in the shared Jupyter kernel.');
+  if (block.lean.trim()) {
+    const correspondence = formalizationCorrespondence(block, preceding, contextHash);
+    return { id: block.id, status: 'attached', reason: `Authored Lean source. Checked only when you explicitly run Check Lean. ${correspondence.reason}`, source: block.lean.trim(), correspondence: correspondence.status, correspondenceReason: correspondence.reason };
+  }
+  if (block.kind !== 'theorem' && block.kind !== 'example') return unformalized(block.kind === 'text' ? 'Text remains part of your project without being treated as a formal claim.' : 'Attach Lean source to formalize this definition.');
   try {
     const formula = new FormulaParser(tokensFor(block.content)).parse();
     const name = `block_${block.id.replace(/[^a-zA-Z0-9_]/g, '_')}`;
@@ -246,9 +253,9 @@ function convertBlock(block: Block): BlockConversion {
     const declaration = block.kind === 'example' ? 'example' : `theorem ${name}`;
     const intro = formula.binders.length > 0 ? `\n  intro ${formula.binders.map(binder => `«${binder.name}»`).join(' ')}` : '';
     const source = `${declaration} : ${binders}${renderProposition(formula.proposition, formula.domain)} := by${intro}\n  ${formula.binders.length > 0 ? 'omega' : 'decide'}`;
-    return { id: block.id, status: 'generated', reason: `Translated a parsed ${formula.domain} arithmetic proposition. Unquantified arithmetic uses Int. Lean must still check the proof attempt.`, source };
+    return { id: block.id, status: 'generated', reason: `Translated a parsed ${formula.domain} arithmetic proposition. Unquantified arithmetic uses Int. Lean must still check the proof attempt.`, source, correspondence: 'generated', correspondenceReason: 'The formal statement was generated directly from the current formula using the supported arithmetic grammar.' };
   } catch (error: unknown) {
-    return { id: block.id, status: 'unformalized', reason: error instanceof Error ? error.message : 'Attach Lean source for this notation.', source: '' };
+    return unformalized(error instanceof Error ? error.message : 'Attach Lean source for this notation.');
   }
 }
 
@@ -281,7 +288,8 @@ function codeWithoutCommentsAndStrings(source: string): string {
 }
 
 export function compileWorkspace(workspace: Workspace): Compilation {
-  const blocks = workspace.blocks.map(convertBlock);
+  const contexts = formalizationContexts(workspace.blocks);
+  const blocks = workspace.blocks.map((block, index) => convertBlock(block, workspace.blocks.slice(0, index), contexts[index]!));
   const imports = new Set<string>();
   let moduleMode = false;
   const declarations = blocks.filter(block => block.source).map(block => {

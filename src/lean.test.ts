@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { checkLean, compileWorkspace, generateLean, getCheckTimeout, inspectLeanEnvironment, type LeanResult } from './lean.ts';
-import { initialWorkspace, type Block, type Workspace } from './model.ts';
+import { applyAction, initialWorkspace, type Block, type Workspace } from './model.ts';
 
 function project(content: string, lean = '', kind: Block['kind'] = 'theorem'): Workspace {
   return { revision: 1, title: 'Untitled', events: [], blocks: [{ id: 'claim', kind, title: 'A claim', content, lean }] };
@@ -61,6 +61,30 @@ test('authored Lean is preserved with imports hoisted and never checked automati
   assert.equal(compiled.autoCheck, false);
   assert.ok(compiled.source.indexOf('import Std') < compiled.source.indexOf('namespace Lemma'));
   assert.match(compiled.source, /def identity \(n : Nat\) : Nat := n/);
+  assert.equal(compiled.blocks[0]?.correspondence, 'unreviewed');
+});
+
+test('a successful Lean check cannot renew correspondence after the mathematics changes', async () => {
+  let workspace = applyAction(initialWorkspace(), { type: 'add', kind: 'theorem', title: 'Identity', content: '∀ n : Nat, n = n', lean: 'theorem identity (n : Nat) : n = n := by rfl' });
+  const id = workspace.blocks[0]!.id;
+  assert.equal(compileWorkspace(workspace).blocks[0]?.correspondence, 'current');
+  workspace = applyAction(workspace, { type: 'update', id, patch: { content: '1 + 1 = 3' } });
+  assert.equal(compileWorkspace(workspace).blocks[0]?.correspondence, 'stale');
+  const result = await checked(workspace);
+  assert.equal(result.status, 'verified', result.diagnostics);
+  assert.equal(compileWorkspace(workspace).blocks[0]?.correspondence, 'stale');
+  assert.match(compileWorkspace(workspace).blocks[0]?.correspondenceReason ?? '', /mathematics.*changed/);
+});
+
+test('earlier context edits invalidate downstream authored formalization without changing its Lean', () => {
+  let workspace = applyAction(initialWorkspace(), { type: 'add', kind: 'definition', title: 'Domain', content: 'Let n be a natural number.', lean: 'def domain := Nat' });
+  workspace = applyAction(workspace, { type: 'add', kind: 'theorem', title: 'Identity', content: '∀ n : Nat, n = n', lean: 'theorem identity (n : Nat) : n = n := by rfl' });
+  assert.equal(compileWorkspace(workspace).blocks[1]?.correspondence, 'current');
+  workspace = applyAction(workspace, { type: 'update', id: workspace.blocks[0]!.id, patch: { content: 'Let n be an integer.' } });
+  const compiled = compileWorkspace(workspace);
+  assert.equal(compiled.blocks[1]?.status, 'attached');
+  assert.equal(compiled.blocks[1]?.correspondence, 'stale');
+  assert.match(compiled.blocks[1]?.correspondenceReason ?? '', /earlier mathematical context/);
 });
 
 test('full authored Lean modules preserve module mode and public imports', () => {
