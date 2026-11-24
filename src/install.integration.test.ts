@@ -45,7 +45,7 @@ async function stop(child: ChildProcess): Promise<void> {
 async function ready(server: ChildProcess, url: string, output: () => string): Promise<void> {
   const deadline = performance.now() + 5000;
   while (true) {
-    try { if ((await fetch(`${url}/api/state`, { signal: AbortSignal.timeout(500) })).ok) return; } catch { /* Await this server's listener. */ }
+    try { if ((await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(500) })).ok) return; } catch { /* Await this server's listener. */ }
     assert.equal(server.exitCode, null, output());
     assert.ok(performance.now() < deadline, `Installed service did not start: ${output()}`);
     await delay(20);
@@ -150,11 +150,11 @@ globalThis.fetch = async input => {
   writeFileSync(process.env.LEMMA_TEST_HEALTH_LOG, JSON.stringify({ url, mode }));
   if (url !== 'http://127.0.0.1:4317/api/health') throw new Error('Unexpected desktop preflight URL: ' + url);
   if (mode === 'missing') throw new TypeError('No test service is running.');
-  if (mode === 'incompatible') return Response.json({ application: 'another-service', protocolVersion: 1 });
-  if (mode === 'wrong-protocol') return Response.json({ application: 'lemma', protocolVersion: 2 });
+  if (mode === 'incompatible') return Response.json({ application: 'another-service', protocolVersion: 2 });
+  if (mode === 'wrong-protocol') return Response.json({ application: 'lemma', protocolVersion: 1 });
   if (mode === 'invalid-json') return new Response('unreadable health');
-  if (mode === 'unhealthy') return Response.json({ application: 'lemma', protocolVersion: 1 }, { status: 503 });
-  return Response.json({ application: 'lemma', protocolVersion: 1, dataDirectory: mode === 'mismatch' ? '/another/workspace' : resolve(process.env.LEMMA_DATA_DIR) });
+  if (mode === 'unhealthy') return Response.json({ application: 'lemma', protocolVersion: 2 }, { status: 503 });
+  return Response.json({ application: 'lemma', protocolVersion: 2, dataDirectory: mode === 'mismatch' ? '/another/workspace' : resolve(process.env.LEMMA_DATA_DIR) });
 };
 `);
     const launchEnvironment = {
@@ -232,6 +232,8 @@ globalThis.fetch = async input => {
     assert.equal(response.headers.get('content-type'), 'font/woff2');
     assert.ok((await response.arrayBuffer()).byteLength > 1000);
   }
+  const created = await cli(['project', 'create', 'Installed project', '--json']);
+  assert.equal(created.code, 0, created.stderr);
   const status = await cli(['status', '--json']);
   assert.equal(status.code, 0, status.stderr);
   assert.equal(parseWorkspace(JSON.parse(status.stdout).workspace).blocks.length, 0);
@@ -261,9 +263,12 @@ globalThis.fetch = async input => {
   defaultServer.stdout?.on('data', (chunk: Buffer) => { output += chunk.toString(); });
   defaultServer.stderr?.on('data', (chunk: Buffer) => { output += chunk.toString(); });
   await ready(defaultServer, url, () => output);
+  const defaultProject = await run('lemma', ['project', 'create', 'User project', '--json'], caller, defaultEnvironment);
+  assert.equal(defaultProject.code, 0, defaultProject.stderr);
+  const projectId = (JSON.parse(defaultProject.stdout) as { project: { id: string } }).project.id;
   const renamed = await run('lemma', ['title', 'Persistent user workspace'], caller, defaultEnvironment);
   assert.equal(renamed.code, 0, renamed.stderr);
-  const persisted = parseWorkspace(JSON.parse(await readFile(join(userData, 'workspace.json'), 'utf8')));
+  const persisted = parseWorkspace(JSON.parse(await readFile(join(userData, 'projects', projectId, 'workspace.json'), 'utf8')));
   assert.equal(persisted.title, 'Persistent user workspace');
   await assert.rejects(readFile(join(packageRoot, 'data', 'workspace.json')), { code: 'ENOENT' });
 });

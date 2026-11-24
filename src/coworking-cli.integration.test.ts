@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { applyAction, ConflictError, initialWorkspace, parseAction, type Action, type Workspace } from './model.ts';
 import { formalizationCorrespondence } from './formalization.ts';
+import { PROTOCOL_VERSION } from './protocol.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -15,6 +16,7 @@ test('external CLI proposals are reviewable and guarded edits retain concurrent 
   const sent: Action[] = [];
   const envelope = (): object => ({ workspace, proof: { status: 'idle', revision: workspace.revision, diagnostics: '', durationMs: 0, version: null } });
   const server = createServer((request, response) => {
+    if (request.url === '/api/health') { response.writeHead(200, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ application: 'lemma', protocolVersion: PROTOCOL_VERSION })); return; }
     void (async () => {
       if (request.url === '/api/action') {
         const chunks: Buffer[] = [];
@@ -35,7 +37,7 @@ test('external CLI proposals are reviewable and guarded edits retain concurrent 
   const address = server.address(); assert.ok(address && typeof address !== 'string');
   const url = `http://127.0.0.1:${address.port}`;
   const run = (args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/cli.ts', ...args], { cwd: root, env: { ...process.env, LEMMA_URL: url }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/cli.ts', ...args], { cwd: root, env: { ...process.env, LEMMA_PROJECT: 'test-project', LEMMA_URL: url }, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
     child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });

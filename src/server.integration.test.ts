@@ -62,12 +62,17 @@ test('server isolates persistence, coalesces checks, and never publishes stale p
   context.after(async () => { await stop(child); await rm(directory, { recursive: true, force: true }); });
   const until = performance.now() + 5000;
   while (true) {
-    try { if ((await fetch(`${url}/api/state`)).ok) break; } catch { /* Wait for this test's listener. */ }
+    try { if ((await fetch(`${url}/api/health`)).ok) break; } catch { /* Wait for this test's listener. */ }
     assert.ok(performance.now() < until, `Server did not start: ${output}`);
     await delay(20);
   }
-  const post = (path: string, value: unknown): Promise<Response> => fetch(`${url}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value), signal: AbortSignal.timeout(15_000) });
-  assert.deepEqual(await (await fetch(`${url}/api/health`)).json(), { application: 'lemma', protocolVersion: 1, workspaceRoot: root, dataDirectory: data, pid: child.pid });
+  const created = await fetch(`${url}/api/projects`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'Server test' }) });
+  assert.equal(created.status, 200);
+  const projectId = (await created.json() as { project: { id: string } }).project.id;
+  const projectData = join(data, 'projects', projectId);
+  const headers = { 'Content-Type': 'application/json', 'X-Lemma-Project': projectId };
+  const post = (path: string, value: unknown): Promise<Response> => fetch(`${url}${path}`, { method: 'POST', headers, body: JSON.stringify(value), signal: AbortSignal.timeout(15_000) });
+  assert.deepEqual(await (await fetch(`${url}/api/health`)).json(), { application: 'lemma', protocolVersion: 2, workspaceRoot: root, dataDirectory: data, pid: child.pid });
   const runtimeModule = await fetch(`${url}/src/model.ts`);
   assert.equal(runtimeModule.status, 200);
   assert.match(runtimeModule.headers.get('content-type') ?? '', /javascript/);
@@ -85,29 +90,29 @@ test('server isolates persistence, coalesces checks, and never publishes stale p
   }
   assert.equal((await readFile(checks, 'utf8')).trim().split('\n').length, 1, 'Concurrent checks must share one Lean execution.');
 
-  const persisted = await readFile(join(data, 'workspace.json'), 'utf8');
-  await rename(join(data, 'Workspace.lean'), join(data, 'Workspace.lean.saved'));
-  await mkdir(join(data, 'Workspace.lean'));
+  const persisted = await readFile(join(projectData, 'workspace.json'), 'utf8');
+  await rename(join(projectData, 'Workspace.lean'), join(projectData, 'Workspace.lean.saved'));
+  await mkdir(join(projectData, 'Workspace.lean'));
   const failed = await post('/api/action', { type: 'title', text: 'This transaction must fail.' });
   assert.equal(failed.status, 400);
-  assert.equal(await readFile(join(data, 'workspace.json'), 'utf8'), persisted, 'A failed derived export cannot commit the authoritative JSON.');
-  assert.equal(envelope(await (await fetch(`${url}/api/state`)).json()).workspace.revision, 1);
-  await rm(join(data, 'Workspace.lean'), { recursive: true });
-  await rename(join(data, 'Workspace.lean.saved'), join(data, 'Workspace.lean'));
+  assert.equal(await readFile(join(projectData, 'workspace.json'), 'utf8'), persisted, 'A failed derived export cannot commit the authoritative JSON.');
+  assert.equal(envelope(await (await fetch(`${url}/api/state`, { headers })).json()).workspace.revision, 1);
+  await rm(join(projectData, 'Workspace.lean'), { recursive: true });
+  await rename(join(projectData, 'Workspace.lean.saved'), join(projectData, 'Workspace.lean'));
 
   const mutation = post('/api/action', { type: 'update', id: 'identity', patch: { lean: 'theorem impossible : False := by decide' } });
-  const reads = Array.from({ length: 12 }, async () => envelope(await (await fetch(`${url}/api/state`)).json()));
+  const reads = Array.from({ length: 12 }, async () => envelope(await (await fetch(`${url}/api/state`, { headers })).json()));
   const changed = envelope(await (await mutation).json());
   for (const state of [...await Promise.all(reads), changed]) assert.equal(state.proof.revision, state.workspace.revision, 'Every visible proof belongs to the visible model revision.');
   assert.equal(changed.workspace.revision, 2);
   assert.equal(changed.proof.status, 'idle');
 
-  const before = await stat(join(data, 'workspace.json'));
+  const before = await stat(join(projectData, 'workspace.json'));
   await delay(25);
   const duplicate = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/server.ts'], { cwd: root, env: environment, stdio: 'ignore' });
   context.after(() => stop(duplicate));
   assert.equal(await exited(duplicate), 1);
-  assert.equal((await stat(join(data, 'workspace.json'))).mtimeMs, before.mtimeMs, 'A failed second listener must not rewrite workspace files.');
+  assert.equal((await stat(join(projectData, 'workspace.json'))).mtimeMs, before.mtimeMs, 'A failed second listener must not rewrite workspace files.');
 
   const rejected = await post('/api/check', {});
   assert.equal(rejected.status, 200);
@@ -149,7 +154,10 @@ test('desktop service closes its listener and running checker when its owner pip
     assert.ok(performance.now() < until, `Desktop service did not start: ${output}`);
     await delay(20);
   }
-  const headers = { 'Content-Type': 'application/json' };
+  const created = await fetch(`${url}/api/projects`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'Lifecycle test' }) });
+  assert.equal(created.status, 200);
+  const projectId = (await created.json() as { project: { id: string } }).project.id;
+  const headers = { 'Content-Type': 'application/json', 'X-Lemma-Project': projectId };
   const added = await fetch(`${url}/api/action`, { method: 'POST', headers, body: JSON.stringify({ type: 'add', kind: 'theorem', lean: 'theorem identity (n : Nat) : n = n := rfl' }) });
   assert.equal(added.status, 200);
   let finishedBeforeShutdown: string | undefined;

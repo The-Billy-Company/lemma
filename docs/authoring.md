@@ -1,6 +1,6 @@
 # Writing mathematics with an external agent
 
-Lemma is a shared mathematical notebook. You write and review mathematics in the app; your agent works in its own terminal through `lemma`. There is no embedded agent or chat to configure. Lean and Python are optional companions to your mathematical writing.
+Lemma saves your mathematics in projects. Open or create a project from the app's landing page. You write and review mathematics in the app; your agent works in its own terminal through `lemma`. There is no embedded agent or chat to configure. Lean and Python are optional companions to your mathematical writing.
 
 ## Write and edit in the app
 
@@ -30,9 +30,11 @@ Lean source lives separately in `lean`; executable Python lives in `python`. Put
 
 ## Work through the CLI
 
-Read the notebook before editing it. JSON output includes block IDs and versions, workspace revision, attached source, proposals, and available proof/execution results:
+Choose the project once, then read the notebook before editing it. The CLI remembers the selection across commands and directories; switching projects in the app does not change it. Use `LEMMA_PROJECT=<id>` to pin a concurrent agent to its project. JSON output includes project identity, block IDs and versions, workspace revision, attached source, proposals, and available proof/execution results:
 
 ```sh
+lemma project list
+lemma project use 'My project'
 lemma status --json
 lemma get loss --json
 ```

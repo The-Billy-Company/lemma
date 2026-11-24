@@ -1,9 +1,12 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
 import { basename, extname, join, resolve } from 'node:path';
 import { parseAction, parseWorkspace, type Action, type BlockKind, type BlockPatch, type Workspace } from './model.ts';
 import type { LeanEnvironment } from './lean.ts';
 import { parseJupyterState, parseJupyterEnvironment, type JupyterRun } from './jupyter-protocol.ts';
-import { packageRoot } from './runtime.ts';
+import { dataDirectory, packageRoot } from './runtime.ts';
+import type { ProjectSummary } from './projects.ts';
+import { PROTOCOL_VERSION } from './protocol.ts';
 
 const { version } = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8')) as { version: string };
 const HELP = `Lemma ${version} — a shared mathematical workspace
@@ -13,6 +16,10 @@ Usage: lemma <command>
   --version, -v                       Print the installed version
   desktop                             Open the native Tauri app
   serve                               Run the local service independently
+  project list [--json]               List saved projects
+  project create <title> [--json]     Create a project and remember it
+  project use <id|title> [--json]      Remember a project for later commands
+  project current [--json]            Show the selected project
   status [--json]                     Read the live workspace
   get <id> [--json]                    Read one block with its revision
   watch [options]                     Follow workspace and proof updates
@@ -48,6 +55,10 @@ lean accepts --json; lean --check also accepts --if-revision <number>.
 watch accepts --json (NDJSON), --after <revision>, --once,
 and --timeout <seconds>. Without --after it emits the current state first.
 JSON errors go to stderr. Exit codes: 0 success, 1 failure, 2 conflict.
+
+Select once with project create or project use. The CLI remembers its project
+across directories and invocations, independently of the project open in the app.
+Use --project <id> or LEMMA_PROJECT for a temporary override.
 
 The CLI and app share http://127.0.0.1:4317; override with LEMMA_URL.
 `;
@@ -97,6 +108,100 @@ class CliError extends Error {
     super(message); this.code = code; this.details = details;
   }
 }
+let projectOverride: string | undefined;
+let projectSelection: Promise<string | undefined> | undefined;
+let serviceHandshake: Promise<void> | undefined;
+function requireProjectService(): Promise<void> {
+  serviceHandshake ??= (async () => {
+    let response: Response;
+    try { response = await fetch(`${baseUrl()}/api/health`, { signal: AbortSignal.timeout(5000) }); }
+    catch (error) { throw new CliError(`Cannot reach Lemma at ${baseUrl()}. Start it with lemma desktop or lemma serve. ${error instanceof Error ? error.message : ''}`, 'connection_failed'); }
+    let health: unknown;
+    try { health = await response.json(); } catch { /* Invalid health fails the compatibility check below. */ }
+    if (!response.ok || typeof health !== 'object' || health === null || !('application' in health) || health.application !== 'lemma' || !('protocolVersion' in health) || health.protocolVersion !== PROTOCOL_VERSION) throw new CliError(`The service at ${baseUrl()} does not support Lemma's project protocol (${PROTOCOL_VERSION}). Quit and restart the old Lemma app or service with the updated version before using the CLI.`, 'incompatible_service');
+  })();
+  return serviceHandshake;
+}
+function projectId(value: unknown): string {
+  if (typeof value !== 'string' || !/^[a-z0-9][a-z0-9-]{0,79}$/.test(value)) throw new CliError('Project ID must contain lowercase letters, digits, or hyphens.', 'invalid_input');
+  return value;
+}
+function selectionFile(): string {
+  return join(dataDirectory, 'cli-projects', `${createHash('sha256').update(baseUrl()).digest('hex')}.json`);
+}
+async function selectedProject(required = true): Promise<string | undefined> {
+  const override = projectOverride ?? process.env.LEMMA_PROJECT;
+  if (override !== undefined) return projectId(override);
+  projectSelection ??= (async () => {
+    let input: unknown;
+    try { input = JSON.parse(await readFile(selectionFile(), 'utf8')); }
+    catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+      throw new CliError(`Could not read the saved CLI project. Select it again with lemma project use <id>. ${error instanceof Error ? error.message : ''}`, 'project_selection_invalid');
+    }
+    if (typeof input !== 'object' || input === null || !('origin' in input) || input.origin !== baseUrl() || !('projectId' in input)) throw new CliError('Invalid saved CLI project. Select it again with lemma project use <id>.', 'project_selection_invalid');
+    return projectId(input.projectId);
+  })();
+  const selected = await projectSelection;
+  if (!selected && required) throw new CliError('Choose a project first: lemma project create "My project" or lemma project use <id>. Run lemma project list to see saved projects.', 'project_required');
+  return selected;
+}
+async function rememberProject(id: string): Promise<void> {
+  const file = selectionFile();
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  await mkdir(join(dataDirectory, 'cli-projects'), { recursive: true });
+  try {
+    await writeFile(temporary, JSON.stringify({ origin: baseUrl(), projectId: projectId(id) }) + '\n', { mode: 0o600 });
+    await rename(temporary, file);
+    projectSelection = Promise.resolve(id);
+  } finally { await rm(temporary, { force: true }); }
+}
+function projectFrom(value: unknown): ProjectSummary {
+  if (typeof value !== 'object' || value === null || !('id' in value) || !('title' in value) || typeof value.title !== 'string' || !value.title.trim() || value.title.length > 160 || !('createdAt' in value) || typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt)) || !('updatedAt' in value) || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))) throw new CliError('Server returned an invalid project.', 'invalid_response');
+  return { id: projectId(value.id), title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt };
+}
+async function projects(): Promise<ProjectSummary[]> {
+  const result: unknown = JSON.parse(await request('/api/projects'));
+  if (typeof result !== 'object' || result === null || !('projects' in result) || !Array.isArray(result.projects)) throw new CliError('Server returned an invalid project list.', 'invalid_response');
+  return result.projects.map(projectFrom);
+}
+async function projectCommand(args: string[]): Promise<void> {
+  const parsed = argumentsFor(args, [], ['json']); requireCount(parsed, 1, 2);
+  const command = positional(parsed, 0), json = parsed.flags.has('json');
+  if (command === 'list') {
+    requireCount(parsed, 1);
+    const saved = await projects(), selected = await selectedProject(false);
+    if (json) console.log(JSON.stringify({ projects: saved, selectedProjectId: selected ?? null }, null, 2));
+    else if (!saved.length) console.log('No saved projects. Create one with lemma project create "My project".');
+    else for (const project of saved) console.log(`${project.id}${project.id === selected ? ' *' : ''}\t${project.title}`);
+    return;
+  }
+  if (command === 'current') {
+    requireCount(parsed, 1);
+    const { envelope } = stateFrom(await request('/api/state'));
+    const project = projectFrom(envelope.project);
+    console.log(json ? JSON.stringify({ project }, null, 2) : `${project.title}\n${project.id}`); return;
+  }
+  if (command !== 'use' && command !== 'create') throw new CliError('Use lemma project list, create <title>, use <id|title>, or current.', 'invalid_input');
+  requireCount(parsed, 2);
+  let project: ProjectSummary;
+  if (command === 'create') {
+    const { envelope } = stateFrom(await request('/api/projects', { title: positional(parsed, 1) }));
+    project = projectFrom(envelope.project);
+  } else {
+    const target = positional(parsed, 1), saved = await projects();
+    const exact = saved.find(candidate => candidate.id === target);
+    const matches = exact ? [exact] : saved.filter(candidate => candidate.title === target);
+    if (!matches.length) throw new CliError(`Unknown project: ${target}. Run lemma project list.`, 'project_not_found');
+    if (matches.length > 1) throw new CliError(`Several projects are named ${target}. Select one by ID from lemma project list.`, 'project_ambiguous');
+    const match = matches[0]!;
+    const { envelope } = stateFrom(await request('/api/state', undefined, match.id));
+    project = projectFrom(envelope.project);
+  }
+  try { await rememberProject(project.id); }
+  catch (error) { throw new CliError(`Project ${project.id} is saved, but its CLI selection could not be remembered. Run lemma project use ${project.id}. ${error instanceof Error ? error.message : ''}`, 'project_selection_failed', { projectId: project.id }); }
+  console.log(json ? JSON.stringify({ project }, null, 2) : `Selected ${project.title}\n${project.id}\nFuture commands use this project.`);
+}
 async function responseError(response: Response): Promise<CliError> {
   const body = await response.text();
   let message = body;
@@ -115,13 +220,16 @@ async function responseError(response: Response): Promise<CliError> {
   } catch { /* Preserve non-JSON diagnostics. */ }
   return new CliError(`${response.status}: ${message}`, code, details);
 }
-async function request(path: string, payload?: unknown): Promise<string> {
+async function request(path: string, payload?: unknown, explicitProject?: string): Promise<string> {
+  const scoped = path !== '/api/projects' && !path.endsWith('/environment');
+  const project = scoped ? explicitProject ?? await selectedProject() : undefined;
+  await requireProjectService();
   let response: Response;
   try {
     response = await fetch(`${baseUrl()}${path}`, {
-      method: payload === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', 'X-Lemma-Actor': 'cli' },
+      method: payload === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', 'X-Lemma-Actor': 'cli', ...(project ? { 'X-Lemma-Project': project } : {}) },
       body: payload === undefined ? undefined : JSON.stringify(payload),
-      signal: AbortSignal.timeout(path === '/api/check' || path === '/api/jupyter/run' ? 330_000 : path.startsWith('/api/jupyter/') && (path.endsWith('/environment') || path.endsWith('/restart')) ? 30_000 : path === '/api/lean/environment' ? 15_000 : 5_000),
+      signal: AbortSignal.timeout(path === '/api/check' || path === '/api/jupyter/run' ? 330_000 : path.endsWith('/environment') || path === '/api/jupyter/restart' ? 30_000 : 5_000),
     });
   } catch (error) { throw new CliError(`Cannot reach Lemma at ${baseUrl()}. Start it with lemma desktop or lemma serve. ${error instanceof Error ? error.message : ''}`, 'connection_failed'); }
   if (!response.ok) throw await responseError(response);
@@ -260,6 +368,8 @@ async function blockFields(args: Arguments): Promise<BlockPatch> {
   return patch;
 }
 async function watch(args: Arguments): Promise<void> {
+  const project = await selectedProject();
+  await requireProjectService();
   const afterValue = args.options.get('after');
   const after = afterValue === undefined ? undefined : revision(afterValue, '--after');
   const timeoutValue = args.options.get('timeout');
@@ -280,7 +390,7 @@ async function watch(args: Arguments): Promise<void> {
   const connectTimeout = setTimeout(() => controller.abort(new Error('Connection timed out.')), 5000);
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
-    const response = await fetch(`${baseUrl()}/api/events`, { headers: { 'X-Lemma-Actor': 'cli' }, signal: controller.signal });
+    const response = await fetch(`${baseUrl()}/api/events`, { headers: { 'X-Lemma-Actor': 'cli', 'X-Lemma-Project': project! }, signal: controller.signal });
     clearTimeout(connectTimeout);
     if (!response.ok) throw await responseError(response);
     if (!response.headers.get('content-type')?.startsWith('text/event-stream') || !response.body) throw new CliError('Server did not return a live event stream.', 'invalid_response');
@@ -325,9 +435,22 @@ async function outputLine(line: string): Promise<void> {
   await new Promise<void>((resolveOutput, reject) => { process.stdout.write(`${line}\n`, (error) => error ? reject(error) : resolveOutput()); });
 }
 async function main(): Promise<void> {
-  const [command, ...args] = process.argv.slice(2);
+  const input = process.argv.slice(2), remaining: string[] = [];
+  let positionalsOnly = false;
+  for (let index = 0; index < input.length; index += 1) {
+    const value = input[index]!;
+    if (value === '--') positionalsOnly = true;
+    if (!positionalsOnly && value === '--project') {
+      if (projectOverride !== undefined) throw new Error('Duplicate option: --project.');
+      const id = input[++index];
+      if (id === undefined || id.startsWith('--')) throw new Error('--project needs a project ID.');
+      projectOverride = projectId(id);
+    } else remaining.push(value);
+  }
+  const [command, ...args] = remaining;
   if (command === undefined || ['--help', '-h', 'help'].includes(command)) { console.log(HELP); return; }
   switch (command) {
+    case 'project': case 'projects': await projectCommand(args.length ? args : ['list']); return;
     case '--version': case '-v': case '-V': case 'version': {
       const parsed = argumentsFor(args, []); requireCount(parsed, 0);
       console.log(version); return;
@@ -345,11 +468,11 @@ async function main(): Promise<void> {
     }
     case 'get': {
       const parsed = argumentsFor(args, [], ['json']); requireCount(parsed, 1);
-      const { workspace } = stateFrom(await request('/api/state'));
+      const { workspace, envelope } = stateFrom(await request('/api/state'));
       const id = positional(parsed, 0);
       const block = workspace.blocks.find((block) => block.id === id);
       if (!block) throw new CliError(`Unknown block: ${id}.`, 'not_found', { status: 404 });
-      if (parsed.flags.has('json')) console.log(JSON.stringify({ revision: workspace.revision, block }, null, 2));
+      if (parsed.flags.has('json')) console.log(JSON.stringify({ project: envelope.project, revision: workspace.revision, block }, null, 2));
       else {
         console.log(`${block.id} · ${block.kind} · revision ${workspace.revision}\n${block.title || 'Untitled'}`);
         if (block.content) console.log(`\n${block.content}`);

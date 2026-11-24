@@ -30,5 +30,6 @@
 ## Shared mathematical workspace
 
 - Collaborate through the `lemma` CLI against the user's running app or service. Agents run outside Lemma; the app and CLI share source, results, and runtime state.
+- All notebook operations belong to a saved project. Use `lemma project list` and `lemma project use <id>` once; subsequent commands remember that choice independently of the app's open project. For parallel agents, pin `LEMMA_PROJECT=<id>` or use `--project <id>` so another terminal's selection cannot redirect work.
 - Python/Jupyter and Lean are both supported working media. Choose the one that fits the mathematical task. See `jupyter/README.md` for shared Python execution and `lean/README.md` for Lean.
 - Read `lemma status --json` before editing. Run Python with `lemma python <id> --json` or publish a file with `lemma run <file> --json`. Python variables belong to the shared kernel; coordinate interruption and restart, and check result revision and session before relying on outputs.

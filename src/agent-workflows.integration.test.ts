@@ -87,7 +87,7 @@ async function fixture(context: TestContext) {
   context.after(async () => { await Promise.all([...children].map(stop)); await stop(service); await rm(directory, { recursive: true, force: true }); });
   await until(async () => {
     assert.equal(service.exitCode, null, output);
-    try { return (await fetch(`${url}/api/state`, { signal: AbortSignal.timeout(250) })).ok; } catch { return false; }
+    try { return (await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(250) })).ok; } catch { return false; }
   }, () => `Agent test service did not start: ${output}`);
   const start = (args: string[], input?: string): Invocation => {
     const invocation = invoke(args, directory, env, input);
@@ -95,20 +95,23 @@ async function fixture(context: TestContext) {
     return invocation;
   };
   const cli = (args: string[], input?: string): Promise<Result> => start(args, input).result;
+  const created = await cli(['project', 'create', 'Agent collaboration', '--json']);
+  assert.equal(created.code, 0, created.stderr);
+  const projectId = (JSON.parse(created.stdout) as { project: { id: string } }).project.id;
   const state = async (): Promise<Envelope> => {
     const result = await cli(['status', '--json']);
     assert.equal(result.code, 0, result.stderr);
     return envelope(result.stdout);
   };
   const human = async (action: unknown): Promise<void> => {
-    const response = await fetch(`${url}/api/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(action), signal: AbortSignal.timeout(1000) });
+    const response = await fetch(`${url}/api/action`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Lemma-Project': projectId }, body: JSON.stringify(action), signal: AbortSignal.timeout(1000) });
     assert.equal(response.status, 200, await response.text());
   };
-  return { directory, data, url, cli, start, state, human, stopService: () => stop(service) };
+  return { directory, data: join(data, 'projects', projectId), url, projectId, cli, start, state, human, stopService: () => stop(service) };
 }
 
 test('external CLI agents read, edit safely, and recover from a human or competing agent edit', { timeout: 25_000 }, async context => {
-  const { cli, state, human } = await fixture(context);
+  const { cli, state, human, projectId } = await fixture(context);
   const initial = await state();
   const added = await cli(['add', 'text', 'A shared question', '--content', 'Agent draft', '--if-revision', String(initial.workspace.revision), '--json']);
   assert.equal(added.code, 0, added.stderr);
@@ -118,7 +121,10 @@ test('external CLI agents read, edit safely, and recover from a human or competi
   assert.equal(created.workspace.events.at(-1)?.actor, 'cli');
   const get = await cli(['get', block.id, '--json']);
   assert.equal(get.code, 0, get.stderr);
-  assert.deepEqual(JSON.parse(get.stdout), { revision: created.workspace.revision, block });
+  const retrieved = JSON.parse(get.stdout) as { project: { id: string }; revision: number; block: unknown };
+  assert.equal(retrieved.project.id, projectId);
+  assert.equal(retrieved.revision, created.workspace.revision);
+  assert.deepEqual(retrieved.block, block);
   const readable = await cli(['get', block.id]);
   assert.equal(readable.code, 0, readable.stderr);
   assert.match(readable.stdout, /Agent draft/);
@@ -293,7 +299,7 @@ test('batch reset clears retained execution results when a new block reuses the 
 });
 
 test('CLI watch streams revisions and proof updates with bounded waits and clean cancellation', { timeout: 20_000 }, async context => {
-  const { cli, state, start, url, stopService } = await fixture(context);
+  const { cli, state, start, url, projectId, stopService } = await fixture(context);
   const initial = await state();
   const once = await cli(['watch', '--json', '--once', '--timeout', '2']);
   assert.equal(once.code, 0, once.stderr);
@@ -310,7 +316,7 @@ test('CLI watch streams revisions and proof updates with bounded waits and clean
 
   const watching = start(['watch', '--json']);
   await until(() => watching.stdout().trim().length > 0, () => 'watch did not emit its initial state');
-  const response = await fetch(`${url}/api/check`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(1000) });
+  const response = await fetch(`${url}/api/check`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Lemma-Project': projectId }, body: '{}', signal: AbortSignal.timeout(1000) });
   assert.equal(response.status, 200);
   await until(() => watching.stdout().split('\n').slice(0, -1).some(line => envelope(line).proof.status === 'failed'), () => `watch did not emit the proof result: ${watching.stdout()}`);
   const lines = watching.stdout().trim().split('\n').map(envelope);

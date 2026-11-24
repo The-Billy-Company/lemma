@@ -8,6 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const ADDRESS: &str = "127.0.0.1:4317";
+// Must match src/protocol.ts: notebook operations require explicit project scope.
+const PROTOCOL_VERSION: u32 = 2;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
@@ -114,7 +116,7 @@ struct Health {
 
 fn matches_health(value: &Health, root: &Path, data_directory: Option<&Path>) -> bool {
     value.application == "lemma"
-        && value.protocol_version == 1
+        && value.protocol_version == PROTOCOL_VERSION
         && match (data_directory, value.data_directory.as_deref()) {
             (Some(expected), Some(actual)) => {
                 normalized_absolute_path(actual).is_ok_and(|actual| actual == expected)
@@ -168,7 +170,7 @@ fn health(root: &Path, data_directory: Option<&Path>) -> io::Result<bool> {
     }
     if !headers.starts_with("HTTP/1.1 200 ") && !headers.starts_with("HTTP/1.0 200 ") {
         return Err(io::Error::other(
-            "Port 4317 is occupied by an incompatible service. Stop that service before opening Lemma.",
+            "Port 4317 is occupied by an incompatible service. Quit the running Lemma app or stop lemma serve, then reopen Lemma to start the updated service.",
         ));
     }
     let marker: Health = serde_json::from_str(body).map_err(|_| {
@@ -176,7 +178,7 @@ fn health(root: &Path, data_directory: Option<&Path>) -> io::Result<bool> {
     })?;
     if !matches_health(&marker, root, data_directory) {
         return Err(io::Error::other(
-            "Port 4317 belongs to a different Lemma workspace or protocol.",
+            "Port 4317 belongs to a different Lemma workspace or protocol. Quit the running Lemma app or stop lemma serve, then reopen Lemma to start the updated service.",
         ));
     }
     Ok(true)
@@ -423,15 +425,15 @@ mod tests {
         let root = Path::new("/workspace/lemma");
         let mut marker = Health {
             application: "lemma".into(),
-            protocol_version: 1,
+            protocol_version: PROTOCOL_VERSION,
             workspace_root: root.into(),
             data_directory: None,
             pid: 42,
         };
         assert!(matches_health(&marker, root, None));
-        marker.protocol_version = 2;
-        assert!(!matches_health(&marker, root, None));
         marker.protocol_version = 1;
+        assert!(!matches_health(&marker, root, None));
+        marker.protocol_version = PROTOCOL_VERSION;
         marker.workspace_root = "/other".into();
         assert!(!matches_health(&marker, root, None));
         marker.workspace_root = root.into();
@@ -445,7 +447,7 @@ mod tests {
         let data = Path::new("/user/lemma-data");
         let mut marker = Health {
             application: "lemma".into(),
-            protocol_version: 1,
+            protocol_version: PROTOCOL_VERSION,
             workspace_root: "/Applications/Lemma.app/Contents/Resources/app".into(),
             data_directory: Some(data.into()),
             pid: 42,

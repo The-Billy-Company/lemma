@@ -1,6 +1,6 @@
 # Lemma
 
-A local Tauri workspace for working through mathematics together with prose, Jupyter/Python, and Lean. Start with a blank page. Add notes, definitions, theorems, examples, and Python cells in the app or through the CLI. Both views share source, execution results, and a live Jupyter kernel.
+A local Tauri workspace for working through mathematics together with prose, Jupyter/Python, and Lean. Open or create a saved project from the app's landing page, then add notes, definitions, theorems, examples, and Python cells in the app or through the CLI. Both views share that project's source, execution results, and live Jupyter kernel.
 
 See [Writing mathematics with an external agent](docs/authoring.md) for the visual equation editor, shared Markdown and LaTeX, reviewable suggestions, and the relationship between mathematics, Lean, and programs.
 
@@ -23,9 +23,12 @@ lemma desktop
 
 `lemma -v` and `lemma version` also print the installed version. Open the app with `lemma desktop`, Finder, or Spotlight. Opening the installed app does not run Cargo. The package includes compiled JavaScript and its web assets; the CLI has no runtime npm dependencies. `LEMMA_APPLICATIONS_DIR` selects another application directory.
 
-The native window owns its local service. Quitting the app stops that owned service, its Jupyter kernel, and any running Lean check. The CLI uses the same workspace:
+After upgrading from the single-notebook version, quit and reopen Lemma (or restart `lemma serve`) to load project support. The CLI and desktop launcher reject an older running service before sending notebook operations.
+
+The native window owns its local service. Quitting the app stops that owned service, its project kernels, and any running Lean checks. Select a project once for the CLI:
 
 ```sh
+lemma project create 'My mathematical project'
 lemma status
 lemma title 'A mathematical question'
 lemma add text --content 'What should we investigate?'
@@ -40,13 +43,30 @@ lemma lean --check
 lemma lean --out Workspace.lean
 ```
 
-Run `lemma --help` for all commands. File arguments resolve from your current directory. Blocks retain their order so Python cells and formal declarations can depend on earlier ones. The app starts with no preset mathematical topic.
+Run `lemma --help` for all commands. File arguments resolve from your current directory. Blocks retain their order so Python cells and formal declarations can depend on earlier ones. New projects start blank.
 
-New installations store notebooks outside the package: `~/Library/Application Support/Lemma` on macOS, `$XDG_DATA_HOME/lemma` (or `~/.local/share/lemma`) on Linux, and `%LOCALAPPDATA%\Lemma` on Windows. `LEMMA_DATA_DIR` selects another workspace directory. An existing checkout's `data/workspace.json` remains in use when running that checkout or linking it for development.
+## Saved projects
+
+The app opens to a project picker with saved projects ordered by their latest edit. Create a project there or open an existing one. Edits save automatically; the **Projects** button saves pending changes before returning to the picker. Reopening a project restores its notebook and saved outputs.
+
+Projects created in the app and CLI appear in the same list. To select an existing project for terminal work:
+
+```sh
+lemma project list
+lemma project use 'My mathematical project'
+lemma project current
+lemma status --json
+```
+
+`project create` and `project use` remember the selection across commands and working directories for that service origin and data directory. Use a project ID when names are duplicated. The CLI selection is independent of the project open in the app, so switching the app cannot redirect an agent's edits. For concurrent agents, pin each process with `LEMMA_PROJECT=<id>` or pass `--project <id>` for a single command; these overrides do not change the remembered selection. `--project` takes precedence over `LEMMA_PROJECT`, which takes precedence over the saved choice.
+
+Every notebook read, edit, Lean check, and Python operation requires a project. Without a selection, the CLI explains how to choose one. Each project owns its revisions, drafts, proof state, saved results, and Python variables. Switching projects does not restart another project's running computation; quitting the service ends all kernels.
+
+New installations store projects outside the package: `~/Library/Application Support/Lemma` on macOS, `$XDG_DATA_HOME/lemma` (or `~/.local/share/lemma`) on Linux, and `%LOCALAPPDATA%\Lemma` on Windows. `LEMMA_DATA_DIR` selects another data directory. Projects live in `projects/<id>/` beneath it. An existing checkout's `data/` remains the data root when running that checkout or linking it for development. An older `workspace.json` and its saved outputs are copied into the saved project `legacy` on first start; the original files are preserved. Select it with `lemma project use legacy`.
 
 ## CLI collaboration
 
-Agents run outside Lemma and work alongside you through the CLI. Read `lemma status --json` for the complete workspace, proof status, generated Lean source, and conversion details. `lemma get <id> --json` returns one block and its workspace revision; without `--json`, it prints the block's contents.
+Agents run outside Lemma and work alongside you through the CLI. Choose a project with `lemma project use <id>` before collaborating, or pin `LEMMA_PROJECT` for parallel work. Read `lemma status --json` for the complete workspace, proof status, generated Lean source, and conversion details. State envelopes include the project identity. `lemma get <id> --json` returns one block, its project, and workspace revision; without `--json`, it prints the block's contents.
 
 Use the revision from a read as a precondition when writing. Every mutation accepts `--if-revision <n>` and `--json`, including `add`, `set`, `remove`, `move`, `title`, `reset`, `compile`, and `batch`:
 
@@ -86,7 +106,9 @@ lemma watch --after 12 --once --timeout 60 --json
 
 `watch --json` writes newline-delimited state envelopes, including proof updates. It starts with the current snapshot; `--after <n>` filters out snapshots at revision `n` or earlier. `--once` exits after the first matching snapshot, and `--timeout <seconds>` bounds the wait (a timeout exits with status 1 and code `timeout`). Stop an ongoing watch with Ctrl-C.
 
-Only saved changes appear in CLI reads and watches. The app saves block edits after you pause typing; title edits save when committed or when the field loses focus. Unsaved browser drafts are local to that browser.
+Only saved changes appear in CLI reads and watches. The app saves block edits after you pause typing; title edits save when committed or when the field loses focus. Unsaved browser drafts are local to that browser and project.
+
+HTTP clients list or create projects with `GET /api/projects` or `POST /api/projects` with `{ "title": "My project" }`. Scope notebook endpoints using the `X-Lemma-Project: <id>` header or `?project=<id>` query parameter, including event streams and Lean exports. Missing or unknown selections fail instead of falling back to another project.
 
 To verify an exact revision, use `lemma lean --check --if-revision <n> --json`. `compile` checks the revision containing its submitted block and reports a conflict if the workspace changes first. A failed or interrupted check retains the block; inspect it before submitting another `compile`. JSON errors after publishing with `compile` or `run` include `retainedBlockId` and `publishedRevision` when available. When combining `--check` with `--out`, the exported source comes from the checked snapshot.
 
@@ -111,7 +133,7 @@ The service and CLI use Node's built-in APIs. Lean checks require an existing ma
 
 ## Jupyter/Python work
 
-Python computations are a first-class part of the shared notebook, alongside Lean arguments. The app's Python cells and the CLI use one real Jupyter kernel: variables defined by either collaborator are available to the other, and outputs appear in both views. Agents collaborate through the CLI as external clients; Lemma does not host an embedded agent.
+Python computations are a first-class part of the shared notebook, alongside Lean arguments. The app's Python cells and the CLI use one real Jupyter kernel per project: variables defined by either collaborator are available to the other within that project, and outputs appear in both views. Agents collaborate through the CLI as external clients; Lemma does not host an embedded agent.
 
 Run `lemma setup-jupyter` once with Python 3.9 or newer available. This creates a dedicated environment with Jupyter, SymPy, and Matplotlib. Then use **Add Python cell** in the app's Jupyter tab, or publish and execute a file:
 

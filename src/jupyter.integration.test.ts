@@ -30,7 +30,7 @@ async function start(directory: string, python?: string) {
   const address = listener.address(); assert.ok(address && typeof address !== 'string');
   await new Promise<void>(resolve => listener.close(() => resolve()));
   const url = `http://127.0.0.1:${address.port}`;
-  const env = { ...process.env, LEMMA_DATA_DIR: directory, LEMMA_PORT: String(address.port), LEMMA_URL: url, ...(python ? { LEMMA_PYTHON: python } : {}) };
+  const env: NodeJS.ProcessEnv = { ...process.env, LEMMA_DATA_DIR: directory, LEMMA_PORT: String(address.port), LEMMA_URL: url, ...(python ? { LEMMA_PYTHON: python } : {}) };
   const child = spawn(process.execPath, [join(root, 'bin/lemma.mjs'), 'serve'], { cwd: tmpdir(), env, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
   child.stdout?.on('data', (chunk: Buffer) => { output += chunk.toString(); });
@@ -38,13 +38,21 @@ async function start(directory: string, python?: string) {
   const deadline = performance.now() + 10_000;
   try {
     while (true) {
-      try { if ((await fetch(`${url}/api/state`, { signal: AbortSignal.timeout(500) })).ok) break; } catch { /* Wait for service startup. */ }
+      try { if ((await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(500) })).ok) break; } catch { /* Wait for service startup. */ }
       assert.equal(child.exitCode, null, output);
       assert.ok(performance.now() < deadline, output || 'Jupyter integration service did not start.');
       await delay(25);
     }
   } catch (error) { await stop(child); throw error; }
-  const request = async (path: string, body?: unknown): Promise<Response> => fetch(`${url}${path}`, { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(45_000) });
+  const projects = await (await fetch(`${url}/api/projects`)).json() as { projects: { id: string }[] };
+  let projectId = projects.projects[0]?.id;
+  if (!projectId) {
+    const created = await fetch(`${url}/api/projects`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'Jupyter collaboration' }) });
+    assert.equal(created.status, 200);
+    projectId = (await created.json() as { project: { id: string } }).project.id;
+  }
+  env.LEMMA_PROJECT = projectId;
+  const request = async (path: string, body?: unknown): Promise<Response> => fetch(`${url}${path}`, { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', 'X-Lemma-Project': projectId }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(45_000) });
   const state = async (): Promise<Snapshot> => snapshot(await (await request('/api/state')).json());
   const action = async (body: unknown): Promise<Snapshot> => { const response = await request('/api/action', body); assert.equal(response.status, 200, await response.clone().text()); return snapshot(await response.json()); };
   const run = async (current: Snapshot, id?: string): Promise<Snapshot> => {
@@ -60,7 +68,7 @@ async function start(directory: string, python?: string) {
     command.once('error', error => { clearTimeout(timer); reject(error); });
     command.once('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
   });
-  return { child, request, state, action, run, cli };
+  return { child, request, state, action, run, cli, projectData: join(directory, 'projects', projectId) };
 }
 
 test('missing Python is reported through the service and agent CLI without losing the cell', { timeout: 30_000 }, async context => {
@@ -136,7 +144,7 @@ test('app service and external CLI share Jupyter state, outputs, interruption, r
   assert.equal(current.jupyter.results.find(run => run.id === 'square')?.status, 'error');
   assert.notEqual(current.jupyter.session, session);
   assert.ok(JSON.stringify(current.jupyter.results).includes('NameError'));
-  const persisted = parseJupyterState(JSON.parse(await readFile(join(directory, 'jupyter.json'), 'utf8')));
+  const persisted = parseJupyterState(JSON.parse(await readFile(join(service.projectData, 'jupyter.json'), 'utf8')));
   assert.deepEqual(persisted.results, current.jupyter.results);
   await stop(service.child);
   service = await start(directory, environment.python);

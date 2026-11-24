@@ -48,7 +48,7 @@ async function ready(url, child, output) {
   const deadline = performance.now() + 10_000;
   while (performance.now() < deadline) {
     assert.equal(child.exitCode, null, output());
-    try { if ((await fetch(`${url}/api/state`, { signal: AbortSignal.timeout(500) })).ok) return; } catch { /* Await the isolated service. */ }
+    try { if ((await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(500) })).ok) return; } catch { /* Await the isolated service. */ }
     await delay(25);
   }
   throw new Error(`The isolated Lemma service did not start.\n${output()}`);
@@ -99,6 +99,7 @@ for (const [name, browserType] of /** @type {const} */ ([['chromium', chromium],
     const state = async () => JSON.parse(await cli(['status', '--json']));
     try {
       await ready(url, service, () => output);
+      const project = JSON.parse(await cli(['project', 'create', 'Shared mathematics', '--json'])).project;
       await cli(['add', 'theorem', 'Agent statement', '--content', 'Let $x \\in \\mathbb{R}$. Consider $x^2 \\geq 0$.']);
       browser = await browserType.launch({ headless: true });
       context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
@@ -114,6 +115,9 @@ for (const [name, browserType] of /** @type {const} */ ([['chromium', chromium],
         if (response.url().startsWith(url) && /^\/(?:app\.(?:js|css)|style\.css|assets\/)/.test(new URL(response.url()).pathname) && response.status() >= 400) assetFailures.push(`${response.status()} ${response.url()}`);
       });
       await page.goto(url);
+      await page.locator('#project-landing').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('.block').count(), 0, 'The app must launch into the project picker.');
+      await page.locator(`.project-entry[data-project-id="${project.id}"]`).click();
       const agent = page.locator('.block[data-id="agent-statement"]');
       await agent.locator('.tiptap').waitFor();
       await eventually(async () => (await agent.locator('.katex').count()) === 2, 'CLI mathematics must render as two editable equations.');
@@ -204,7 +208,7 @@ for (const [name, browserType] of /** @type {const} */ ([['chromium', chromium],
       /** @type {(() => void) | undefined} */ let releaseSave;
       const heldSave = new Promise(resolve => { releaseSave = () => resolve(undefined); });
       let intercepted = false;
-      await page.route('**/api/action', async route => {
+      await page.route('**/api/action?*', async route => {
         const action = route.request().postDataJSON();
         if (!intercepted && action.type === 'update' && action.id === 'agent-statement' && action.patch?.content?.includes('My in-progress')) {
           intercepted = true;
@@ -225,13 +229,13 @@ for (const [name, browserType] of /** @type {const} */ ([['chromium', chromium],
         assert.equal((await state()).workspace.blocks.find(/** @param {{id:string}} block */ block => block.id === 'agent-statement')?.content, 'Competing CLI revision: $x^2+4>0$.');
       } finally {
         releaseSave?.();
-        await page.unroute('**/api/action');
+        await page.unroute('**/api/action?*');
       }
 
       /** @type {(() => void) | undefined} */ let releaseOverwrite;
       const heldOverwrite = new Promise(resolve => { releaseOverwrite = () => resolve(undefined); });
       let overwriteIntercepted = false;
-      await page.route('**/api/action', async route => {
+      await page.route('**/api/action?*', async route => {
         const action = route.request().postDataJSON();
         if (!overwriteIntercepted && action.type === 'update' && action.id === 'agent-statement' && action.patch?.content?.includes('Keep this explicitly chosen local revision')) {
           overwriteIntercepted = true; await heldOverwrite;
@@ -248,11 +252,11 @@ for (const [name, browserType] of /** @type {const} */ ([['chromium', chromium],
         await conflict.getByRole('button', { name: 'Keep my version', exact: true }).click();
         await eventually(async () => (await state()).workspace.blocks.find(/** @param {{id:string}} block */ block => block.id === 'agent-statement')?.content.includes('Keep this explicitly chosen local revision'), 'Keeping the local revision must explicitly save against the current remote value.');
       } finally {
-        releaseOverwrite?.(); await page.unroute('**/api/action');
+        releaseOverwrite?.(); await page.unroute('**/api/action?*');
       }
 
       let failedSave = false;
-      await page.route('**/api/action', async route => {
+      await page.route('**/api/action?*', async route => {
         const action = route.request().postDataJSON();
         if (action.type === 'update' && action.id === 'agent-statement' && action.patch?.content?.includes('Recover this local mathematics')) {
           failedSave = true;
@@ -266,7 +270,7 @@ for (const [name, browserType] of /** @type {const} */ ([['chromium', chromium],
       await page.reload();
       await agent.locator('.tiptap[contenteditable="true"]').waitFor();
       assert.match(await agent.locator('.tiptap[contenteditable="true"]').textContent() ?? '', /Recover this local mathematics/);
-      await page.unroute('**/api/action');
+      await page.unroute('**/api/action?*');
       await agent.locator('.tiptap[contenteditable="true"]').press('End');
       await page.keyboard.insertText(' Confirmed.');
       await eventually(async () => (await state()).workspace.blocks.find(/** @param {{id:string}} block */ block => block.id === 'agent-statement')?.content.includes('Confirmed.'), 'A recovered local draft must save normally when the connection is restored.');
@@ -274,7 +278,7 @@ for (const [name, browserType] of /** @type {const} */ ([['chromium', chromium],
       await cli(['set', 'agent-statement', '--lean', 'theorem before_flush (n : Nat) : n = n := by rfl']);
       await eventually(async () => !(await currentPage.locator('#check-lean').isDisabled()), 'Saved formal source must enable the Lean check action.');
       let checkedSavedEdits = false;
-      await page.route('**/api/check', async route => {
+      await page.route('**/api/check?*', async route => {
         const snapshot = await state();
         assert.equal(snapshot.workspace.title, 'All pending edits');
         assert.equal(snapshot.workspace.blocks.find(/** @param {{id:string}} block */ block => block.id === 'agent-statement')?.lean, 'theorem first_flush (n : Nat) : n = n := by rfl');
@@ -295,16 +299,16 @@ for (const [name, browserType] of /** @type {const} */ ([['chromium', chromium],
           /** @type {HTMLButtonElement} */ (document.querySelector('#check-lean')).click();
         });
         await eventually(async () => checkedSavedEdits, 'Save and check must flush multiple formal drafts and the title without conflicting with its own writes.');
-      } finally { await page.unroute('**/api/check'); }
+      } finally { await page.unroute('**/api/check?*'); }
 
       /** @type {(() => void) | undefined} */ let releaseTitleSave;
       const heldTitleSave = new Promise(resolve => { releaseTitleSave = () => resolve(undefined); });
       let titleSaveIntercepted = false, checkedPendingEdits = false;
-      await page.route('**/api/action', async route => {
+      await page.route('**/api/action?*', async route => {
         if (route.request().postDataJSON().type === 'title') { titleSaveIntercepted = true; await heldTitleSave; }
         await route.continue();
       });
-      await page.route('**/api/check', async route => {
+      await page.route('**/api/check?*', async route => {
         const snapshot = await state();
         assert.equal(snapshot.workspace.title, 'An already-saving title');
         assert.equal(snapshot.workspace.blocks.find(/** @param {{id:string}} block */ block => block.id === 'human-mathematics')?.lean, 'theorem pending_flush (n : Nat) : n = n := by rfl');
@@ -328,7 +332,7 @@ for (const [name, browserType] of /** @type {const} */ ([['chromium', chromium],
         releaseTitleSave?.();
         await eventually(async () => checkedPendingEdits, 'Save and check must await an active title save before starting another revision-guarded write.');
       } finally {
-        releaseTitleSave?.(); await page.unroute('**/api/action'); await page.unroute('**/api/check');
+        releaseTitleSave?.(); await page.unroute('**/api/action?*'); await page.unroute('**/api/check?*');
       }
 
       await cli(['add', 'text', 'Limit guard', '--content', 'A valid saved thought.']);
@@ -370,7 +374,7 @@ for (const [name, browserType] of /** @type {const} */ ([['chromium', chromium],
       await page.reload();
       await currentPage.locator('.block[data-id="human-mathematics"] .tiptap').waitFor();
       await eventually(async () => (await currentPage.locator('.block[data-id="human-mathematics"] .katex').count()) === 3, 'Reload must retain the fraction, matrix, and piecewise expression.');
-      const persisted = JSON.parse(await readFile(join(directory, 'workspace.json'), 'utf8'));
+      const persisted = JSON.parse(await readFile(join(directory, 'projects', project.id, 'workspace.json'), 'utf8'));
       assert.equal(persisted.blocks.find(/** @param {{id:string}} block */ block => block.id === 'human-mathematics')?.content, (await state()).workspace.blocks.find(/** @param {{id:string}} block */ block => block.id === 'human-mathematics')?.content);
       await page.evaluate(() => document.fonts.ready);
       assert.deepEqual(errors, [], 'The real app must not emit browser exceptions.');
@@ -397,6 +401,32 @@ for (const [name, browserType] of /** @type {const} */ ([['chromium', chromium],
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'The equation composer must fit a narrow viewport.');
         await page.locator('#equation-cancel').click();
       }
+      await page.locator('[data-project-home]:visible').first().click();
+      await page.locator('#project-landing').waitFor({ state: 'visible' });
+      if (screenshots) await page.screenshot({ path: join(screenshots, `${name}-projects.png`), fullPage: true, animations: 'disabled' });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'The project picker must fit the viewport.');
+      await page.locator('#new-project-button').click();
+      await page.locator('#create-project-name').fill('A second project');
+      await page.locator('#create-project-form button[type="submit"]').click();
+      await page.locator('[data-project-home]:visible').first().waitFor({ state: 'visible' });
+      const secondId = new URL(page.url()).searchParams.get('project');
+      assert.ok(secondId && secondId !== project.id);
+      assert.equal(await page.locator('.block').count(), 0, 'New app projects must start empty.');
+      assert.equal((await state()).project.id, project.id, 'Opening an app project must preserve the remembered CLI selection.');
+      await page.locator('#add-block').click();
+      await page.locator('#new-title').fill('Human mathematics');
+      await page.locator('#add-form button[type="submit"]').click();
+      const secondEditor = page.locator('.block[data-id="human-mathematics"] .tiptap[contenteditable="true"]');
+      await secondEditor.fill('This belongs only to the second project.');
+      await page.locator('[data-project-home]:visible').first().click();
+      await page.locator('#project-landing').waitFor({ state: 'visible' });
+      const secondState = JSON.parse(await cli(['status', '--project', secondId, '--json']));
+      assert.equal(secondState.workspace.blocks[0]?.content.trim(), 'This belongs only to the second project.', 'Leaving a project must flush pending editor saves.');
+      await page.locator(`.project-entry[data-project-id="${project.id}"]`).click();
+      await page.locator('.block[data-id="human-mathematics"] .tiptap').waitFor();
+      assert.ok(!(await state()).workspace.blocks.some(/** @param {{content:string}} block */ block => block.content.includes('This belongs only')), 'Identical block IDs across projects must retain independent content.');
+      assert.ok(!(await page.locator('.block[data-id="human-mathematics"]').textContent())?.includes('This belongs only'), 'Project drafts must stay scoped when switching.');
+      assert.deepEqual(errors, [], 'Project navigation must not emit browser exceptions.');
       success = true;
     } catch (error) {
       await writeFile(join(directory, 'service.log'), output);

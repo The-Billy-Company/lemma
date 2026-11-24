@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f7f6f2">
   <meta name="description" content="A shared place to think through mathematics.">
-  <title>Lemma — Untitled</title>
+  <title>Lemma — Projects</title>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/app.css">
   <script type="module" src="/app.js"></script>
 </head>
-<body data-empty="true" data-view="notebook">
+<body data-empty="true" data-view="notebook" data-project-open="false">
   <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="icon-notebook" viewBox="0 0 24 24"><path d="M5 3.5h14v17H5zM8.5 3.5v17M12 8h4M12 12h4M3 7h3M3 12h3M3 17h3"/></symbol>
     <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
@@ -20,9 +20,24 @@
     <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4"/></symbol>
   </svg>
+  <section id="project-landing" class="project-landing" aria-labelledby="projects-heading">
+    <header class="landing-header"><a class="brand" href="/" aria-label="Lemma home"><span class="brand-mark" aria-hidden="true">λ</span><span>emma<span class="brand-period" aria-hidden="true">.</span></span></a><span class="landing-local"><svg class="icon" aria-hidden="true"><use href="#icon-lock"/></svg>Saved on this Mac</span></header>
+    <main class="landing-main">
+      <div class="landing-intro"><div class="eyebrow"><span class="eyebrow-line" aria-hidden="true"></span>ROOM TO WORK IT OUT</div><h1 id="projects-heading">Pick up a thought.<br>Or begin a new one.</h1><p>Your notebooks, calculations, and formal arguments.<br>Each project keeps your work together, automatically.</p></div>
+      <div class="project-library">
+        <div class="project-library-heading"><div><h2>Your projects</h2><p id="project-list-caption">Loading your projects…</p></div><div class="project-library-actions"><button id="refresh-projects" class="button secondary" aria-label="Refresh projects">Refresh</button><button id="new-project-button" class="button primary"><svg class="icon" aria-hidden="true"><use href="#icon-plus"/></svg>New project</button></div></div>
+        <p id="project-list-error" class="project-list-error" role="alert" hidden></p>
+        <div id="project-list" class="project-list" aria-label="Saved projects" aria-live="polite"></div>
+        <div id="projects-empty" class="projects-empty" hidden><span class="projects-empty-symbol" aria-hidden="true">∴</span><h3>A place for your first question.</h3><p>Create a project to start a notebook.<br>Your work will be saved as you go.</p><button id="first-project-button" class="button secondary">Create your first project<svg class="icon" aria-hidden="true"><use href="#icon-arrow"/></svg></button></div>
+      </div>
+      <aside class="landing-cli"><span class="landing-cli-symbol" aria-hidden="true">&gt;_</span><div><h2>Begin from your command line.</h2><p>Create a project or choose one once. Lemma remembers it for your next command.</p><code>lemma project create "A new question"</code><code>lemma project use &lt;project-id&gt;</code></div></aside>
+      <footer class="landing-footer"><span>PROSE · PYTHON · LEAN</span><span>A place for unfinished ideas.</span></footer>
+    </main>
+  </section>
   <aside class="sidebar" aria-label="Workspace navigation">
     <a class="brand" href="/" title="Lemma home" aria-label="Lemma home"><span class="brand-mark" aria-hidden="true">λ</span><span>emma<span class="brand-period" aria-hidden="true">.</span></span></a>
-    <div class="sidebar-label">WORKSPACE</div>
+    <button id="project-home" class="project-home" data-project-home><span aria-hidden="true">←</span>All projects</button>
+    <div class="sidebar-label">PROJECT</div>
     <button class="nav-link active" data-tab="notebook" aria-label="Notebook: Untitled" title="Notebook"><svg class="icon nav-icon" aria-hidden="true"><use href="#icon-notebook"/></svg><span id="sidebar-title">Untitled</span><span class="nav-active-dot" aria-hidden="true"></span></button>
     <button class="nav-link" data-tab="jupyter" title="Jupyter Python"><span class="nav-icon python-icon" aria-hidden="true">Py</span><span>Jupyter Python</span></button>
     <button class="nav-link" data-tab="lean" title="Lean source"><span class="nav-icon lean-icon" aria-hidden="true">∀</span><span>Lean source</span><span class="tiny-tag" aria-hidden="true">4</span></button>
@@ -36,7 +51,7 @@
   </aside>
   <div class="app">
     <header class="topbar">
-      <div class="breadcrumb"><span class="mobile-brand" aria-hidden="true">λ</span><span class="breadcrumb-root">Workspace</span><span class="breadcrumb-slash" aria-hidden="true">/</span><strong id="breadcrumb-title">Untitled</strong></div>
+      <div class="breadcrumb"><button class="mobile-brand" data-project-home aria-label="All projects" title="All projects">λ</button><button class="breadcrumb-root" data-project-home>Projects</button><span class="breadcrumb-slash" aria-hidden="true">/</span><strong id="breadcrumb-title">Untitled</strong></div>
       <div class="topbar-right"><span id="save-indicator" class="save-indicator" data-state="saved" role="status" aria-live="polite"><svg class="icon" aria-hidden="true"><use href="#icon-check"/></svg><span id="saved-state">Saved on this Mac</span></span><button id="mobile-cli" class="icon-button" aria-label="Open command line help"><svg class="icon" aria-hidden="true"><use href="#icon-terminal"/></svg></button></div>
     </header>
     <main>
@@ -71,7 +86,7 @@
       </section>
       <section id="lean-view" class="view" role="tabpanel" aria-labelledby="lean-tab" tabindex="0">
         <div class="lean-panel">
-          <div class="panel-heading"><div><div class="eyebrow">FROM INTUITION TO PRECISION</div><h2>Ideas, made precise.</h2><p>Formal statements, connected to the thoughts behind them.</p></div><div class="lean-actions"><a class="button secondary" href="/api/lean" download="Workspace.lean"><svg class="icon" aria-hidden="true"><use href="#icon-download"/></svg>Export</a><button id="check-lean" class="button primary" disabled><svg id="check-lean-icon" class="icon" aria-hidden="true"><use href="#icon-check"/></svg><span id="lean-check-label">Check in Lean</span></button></div></div>
+          <div class="panel-heading"><div><div class="eyebrow">FROM INTUITION TO PRECISION</div><h2>Ideas, made precise.</h2><p>Formal statements, connected to the thoughts behind them.</p></div><div class="lean-actions"><a id="export-lean" class="button secondary" href="/api/lean" download="Workspace.lean"><svg class="icon" aria-hidden="true"><use href="#icon-download"/></svg>Export</a><button id="check-lean" class="button primary" disabled><svg id="check-lean-icon" class="icon" aria-hidden="true"><use href="#icon-check"/></svg><span id="lean-check-label">Check in Lean</span></button></div></div>
           <div id="lean-status" class="lean-status" role="status" aria-live="polite">There’s nothing to check yet.</div>
           <div id="conversion-list" class="conversion-list"></div>
           <div class="source-heading"><span><i aria-hidden="true"></i>Workspace.lean</span><span>LEAN 4</span></div>
@@ -83,6 +98,7 @@
       <footer class="page-footer"><span class="footer-tools">PROSE <span aria-hidden="true">·</span> PYTHON <span aria-hidden="true">·</span> LEAN</span><span class="footer-signature">Room to work it out.<span aria-hidden="true">✳</span></span></footer>
     </main>
   </div>
+  <dialog id="create-project-dialog" aria-labelledby="create-project-heading"><form id="create-project-form"><div class="dialog-heading"><div><div class="eyebrow">A QUESTION WORTH FOLLOWING</div><h2 id="create-project-heading">A new project.</h2><p>Give your work a place to grow.</p></div><button type="button" id="close-create-project" class="icon-button" aria-label="Close new project dialog">×</button></div><label class="field-label" for="create-project-name">Project name</label><input id="create-project-name" name="title" maxlength="160" required placeholder="What are you thinking about?" autocomplete="off"><p id="create-project-error" class="project-list-error" role="alert" hidden></p><button id="create-project-submit" class="button primary full-width" type="submit">Create project<svg class="icon" aria-hidden="true"><use href="#icon-arrow"/></svg></button><p class="dialog-footnote">Saved locally. Ready for you and your command line.</p></form></dialog>
   <dialog id="add-dialog" aria-labelledby="add-dialog-title"><form id="add-form">
     <div class="dialog-heading"><div><div class="eyebrow">FOLLOW THE THREAD</div><h2 id="add-dialog-title">A new thought.</h2><p>Give your idea a little structure.</p></div><button type="button" id="close-add" class="icon-button" aria-label="Close dialog">×</button></div>
     <div class="kind-options" role="radiogroup" aria-label="Thought type">
@@ -95,7 +111,7 @@
     <label class="field-label" for="new-title">Give it a name<span>OPTIONAL</span></label><input id="new-title" maxlength="160" placeholder="An idea worth following…" autocomplete="off">
     <button class="button primary full-width" type="submit">Add to the notebook<svg class="icon" aria-hidden="true"><use href="#icon-arrow"/></svg></button><p class="dialog-footnote">It doesn’t have to be finished to belong here.</p>
   </form></dialog>
-  <dialog id="cli-dialog" aria-labelledby="cli-dialog-title"><div class="dialog-heading"><div><div class="eyebrow">THE SAME NOTEBOOK, LIVE</div><h2 id="cli-dialog-title">Think from either side.</h2></div><button id="close-cli" class="icon-button" aria-label="Close command line help">×</button></div><p>You and your agent share this workspace. Run the installed Lemma CLI from any directory; changes appear here immediately.</p><pre class="cli-example">lemma --version
+  <dialog id="cli-dialog" aria-labelledby="cli-dialog-title"><div class="dialog-heading"><div><div class="eyebrow">THE SAME NOTEBOOK, LIVE</div><h2 id="cli-dialog-title">Think from either side.</h2></div><button id="close-cli" class="icon-button" aria-label="Close command line help">×</button></div><p>Choose this project once in your command line. Lemma remembers your selection; changes appear here immediately.</p><pre id="cli-project-command" class="cli-example"></pre><pre class="cli-example">lemma --version
 lemma status --json
 lemma title "A new question"
 lemma add text "A first thought" --content "..."

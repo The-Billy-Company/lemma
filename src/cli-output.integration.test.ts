@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyAction, initialWorkspace, parseAction } from './model.ts';
+import { PROTOCOL_VERSION } from './protocol.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 type Result = { code: number | null; stdout: string; stderr: string };
@@ -17,9 +18,11 @@ async function jsonBody(request: IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-async function mockCli(context: TestContext, handle: (request: IncomingMessage, response: ServerResponse) => Promise<void>) {
+async function mockCli(context: TestContext, handle: (request: IncomingMessage, response: ServerResponse) => Promise<void>, health: unknown = { application: 'lemma', protocolVersion: PROTOCOL_VERSION }) {
   const directory = await mkdtemp(join(tmpdir(), 'lemma-cli-output-'));
+  let healthReads = 0;
   const server = createServer((request, response) => {
+    if (request.url === '/api/health') { healthReads += 1; send(response, health); return; }
     void handle(request, response).catch((error: unknown) => {
       response.writeHead(500, { 'Content-Type': 'application/json' });
       response.end(JSON.stringify({ error: error instanceof Error ? error.message : 'Test server failed.' }));
@@ -36,7 +39,7 @@ async function mockCli(context: TestContext, handle: (request: IncomingMessage, 
   const url = `http://127.0.0.1:${address.port}`;
   const run = (args: string[]): Promise<Result> => new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/cli.ts', ...args], {
-      cwd: root, env: { ...process.env, LEMMA_URL: url }, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: root, env: { ...process.env, LEMMA_PROJECT: 'test-project', LEMMA_URL: url }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = ''; let stderr = '';
     child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
@@ -45,13 +48,49 @@ async function mockCli(context: TestContext, handle: (request: IncomingMessage, 
     child.once('error', (error) => { clearTimeout(deadline); reject(error); });
     child.once('close', (code) => { clearTimeout(deadline); resolve({ code, stdout, stderr }); });
   });
-  return { directory, run };
+  return { directory, run, get healthReads() { return healthReads; } };
 }
 
 function send(response: ServerResponse, value: unknown): void {
   response.writeHead(200, { 'Content-Type': 'application/json' });
   response.end(JSON.stringify(value));
 }
+
+test('CLI refuses an old singleton service before submitting project writes, registry requests, or watches', { timeout: 10_000 }, async context => {
+  let submitted = 0;
+  let workspace = initialWorkspace();
+  const health = { application: 'lemma', protocolVersion: 1 };
+  const service = await mockCli(context, async (request, response) => {
+    submitted += 1;
+    if (request.url === '/api/action') workspace = applyAction(workspace, parseAction(await jsonBody(request)));
+    send(response, { workspace, proof: { status: 'verified', revision: workspace.revision, diagnostics: '', durationMs: 1, version: '4.36.0' } });
+  }, health);
+  for (const args of [
+    ['title', 'Must remain untouched', '--project', 'project-explicit', '--json'],
+    ['project', 'create', 'Must not be created', '--json'],
+    ['watch', '--once', '--timeout', '1', '--json'],
+  ]) {
+    const rejected = await service.run(args);
+    assert.equal(rejected.code, 1, rejected.stderr);
+    assert.equal(rejected.stdout, '');
+    const error = JSON.parse(rejected.stderr);
+    assert.equal(error.code, 'incompatible_service');
+    assert.match(error.error, /Quit and restart/);
+  }
+  health.protocolVersion = PROTOCOL_VERSION; health.application = 'another-app';
+  const wrongApp = await service.run(['title', 'Still untouched', '--json']);
+  assert.equal(JSON.parse(wrongApp.stderr).code, 'incompatible_service');
+  assert.equal(submitted, 0, 'Only health reads may reach a service that does not guarantee project isolation.');
+  assert.equal(service.healthReads, 4);
+
+  health.application = 'lemma';
+  const source = join(service.directory, 'Safe.lean');
+  await writeFile(source, 'theorem safe : True := True.intro\n');
+  const accepted = await service.run(['compile', source, '--json']);
+  assert.equal(accepted.code, 0, accepted.stderr);
+  assert.equal(submitted, 2, 'A compatible service receives the publish and check operations.');
+  assert.equal(service.healthReads, 5, 'Publish and check share one compatibility handshake for the invocation.');
+});
 
 test('checked export uses the verified snapshot even when the live source changes before export', { timeout: 10_000 }, async (context) => {
   const checkedSource = 'theorem original : True := True.intro\n';

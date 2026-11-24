@@ -38,7 +38,7 @@
     "desktop": "node tools/desktop.mjs",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test --test-concurrency=2 src/*.test.ts",
-    "test:e2e": "npm run build && node --test tools/editor.e2e.mjs"
+    "test:e2e": "npm run build && node --test tools/editor.e2e.mjs tools/projects.e2e.mjs"
   },
   "devDependencies": {
     "@tiptap/core": "3.35.0",

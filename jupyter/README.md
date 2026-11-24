@@ -1,6 +1,6 @@
 # Jupyter in Lemma
 
-The app and external agent CLI clients share one Python kernel owned by the local Lemma service. Jupyter/Python cells support exploration, symbolic calculations, numerical experiments, and figures alongside prose and Lean. There is no embedded agent runtime.
+The app and external agent CLI clients share one Python kernel per saved project, owned by the local Lemma service. Each project's variables and outputs are independent. Jupyter/Python cells support exploration, symbolic calculations, numerical experiments, and figures alongside prose and Lean. There is no embedded agent runtime.
 
 ## Setup
 
@@ -14,6 +14,8 @@ Setup needs Python 3.9 or newer and installs the pinned packages in `requirement
 Setup prepares dependencies without executing notebook code. A service that was started before setup can discover the new managed environment on its next kernel start. Restart the service to change its environment variables. A copied desktop app uses the same user environment as the CLI, so setup does not need to modify the app bundle.
 
 ## Collaborating through the CLI
+
+Select a saved project once with `lemma project use <id>`, or create one with `lemma project create 'My project'`. Later commands remember that choice. Pin `LEMMA_PROJECT=<id>` when several agents work in parallel. The selection is independent of the project open in the app.
 
 ```sh
 lemma status --json
@@ -39,8 +41,8 @@ lemma python --interrupt
 lemma python --restart
 ```
 
-The kernel starts when code is first run and retains variables between runs from either the app or CLI. There is one active execution at a time. Interrupt stops the current computation; restart starts a fresh session with empty variables. Run all rebuilds state in notebook order. Service shutdown ends the owned kernel. Python source is saved with the workspace; saved results can remain visible after the session that produced them has ended, with their session and revision recorded.
+The kernel starts when code is first run and retains variables between runs from either the app or CLI in that project. There is one active execution at a time per project. Interrupt stops the current project's computation; restart starts a fresh session with empty variables. Run all rebuilds state in notebook order. Switching projects leaves other projects' kernels available; service shutdown ends all owned kernels. Python source is saved with the workspace; saved results can remain visible after the session that produced them has ended, with their session and revision recorded.
 
-Code runs in the workspace data directory. Use absolute paths when accessing files elsewhere. Cells run for up to 120 seconds by default; `LEMMA_JUPYTER_TIMEOUT_MS` sets another timeout from 100 to 3,600,000 milliseconds. A timeout first interrupts the cell and stops the kernel if it cannot recover. Output limits are reported in cell diagnostics; older outputs may be cleared to keep saved results bounded while retaining their execution metadata.
+Code runs in the project's data directory, `projects/<id>/` beneath the Lemma data root. Use absolute paths when accessing files elsewhere. Cells run for up to 120 seconds by default; `LEMMA_JUPYTER_TIMEOUT_MS` sets another timeout from 100 to 3,600,000 milliseconds. A timeout first interrupts the cell and stops the kernel if it cannot recover. Output limits are reported in cell diagnostics; older outputs may be cleared to keep saved results bounded while retaining their execution metadata.
 
 Long executions, including a sequence of cells run with `--all`, can outlast the CLI's HTTP connection (about five minutes). Losing that connection does not stop the shared run. Inspect `lemma status --json` or follow `lemma watch --json` for its results before deciding whether to execute again.

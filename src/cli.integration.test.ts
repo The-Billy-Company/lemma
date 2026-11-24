@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { applyAction, initialWorkspace, parseAction } from './model.ts';
 import type { LeanEnvironment } from './lean.ts';
 import type { JupyterEnvironment, JupyterState, JupyterRun } from './jupyter-protocol.ts';
+import { PROTOCOL_VERSION } from './protocol.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -23,6 +24,7 @@ test('CLI compile publishes complete source and keeps failed work visible; docto
     libraries: [{ name: 'Mathlib', revision: 'mathlib-revision', source: true, compiled: true }, { name: 'Cslib', revision: 'cslib-revision', source: true, compiled: true }], diagnostics: [],
   };
   const server = createServer((request, response) => {
+    if (request.url === '/api/health') { response.writeHead(200, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ application: 'lemma', protocolVersion: PROTOCOL_VERSION })); return; }
     void (async () => {
       let value: unknown;
       if (request.url === '/api/lean/environment') value = environment;
@@ -49,7 +51,7 @@ test('CLI compile publishes complete source and keeps failed work visible; docto
   assert.ok(address && typeof address !== 'string');
   const url = `http://127.0.0.1:${address.port}`;
   const run = (args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/cli.ts', ...args], { cwd: root, env: { ...process.env, LEMMA_URL: url }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/cli.ts', ...args], { cwd: root, env: { ...process.env, LEMMA_PROJECT: 'test-project', LEMMA_URL: url }, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = ''; let stderr = '';
     child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
     child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
@@ -116,6 +118,7 @@ test('CLI shares Python cells, execution results, controls, and Jupyter readines
   let mixedSessions = false;
   let controls = 0;
   const server = createServer((request, response) => {
+    if (request.url === '/api/health') { response.writeHead(200, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ application: 'lemma', protocolVersion: PROTOCOL_VERSION })); return; }
     void (async () => {
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
@@ -156,7 +159,7 @@ test('CLI shares Python cells, execution results, controls, and Jupyter readines
   context.after(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(directory, { recursive: true, force: true }); });
   const address = server.address(); assert.ok(address && typeof address !== 'string');
   const run = (args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(root, 'src/cli.ts'), ...args], { cwd: directory, env: { ...process.env, LEMMA_URL: `http://127.0.0.1:${address.port}` }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(root, 'src/cli.ts'), ...args], { cwd: directory, env: { ...process.env, LEMMA_PROJECT: 'test-project', LEMMA_URL: `http://127.0.0.1:${address.port}` }, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = ''; let stderr = '';
     child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString(); }); child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
     const deadline = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('Python CLI test timed out.')); }, 5000);

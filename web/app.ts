@@ -4,10 +4,18 @@ import { acknowledgeDraft, draftValues, editDraft, draftExpected, draftConflicts
 import { NotebookEditor } from './editor.ts';
 import { parseLocalDrafts, serializeLocalDrafts } from './local-drafts.ts';
 import { parseJupyterState, parseJupyterEnvironment, type JupyterState, type JupyterRun, type JupyterOutput } from '../src/jupyter-protocol.ts';
+import type { ProjectSummary } from '../src/projects.ts';
 
 interface Proof { status: 'idle' | 'checking' | 'verified' | 'failed' | 'unavailable'; revision: number; diagnostics: string; durationMs: number; version: string | null }
 interface Conversion { id: string; status: 'generated' | 'attached' | 'unformalized'; reason: string; correspondence: 'none' | 'generated' | 'unreviewed' | 'current' | 'stale'; correspondenceReason: string }
-interface Snapshot { workspace: Workspace; proof: Proof; leanSource: string; conversions: Conversion[]; jupyter: JupyterState }
+interface Snapshot { project: ProjectSummary; workspace: Workspace; proof: Proof; leanSource: string; conversions: Conversion[]; jupyter: JupyterState }
+// A document belongs to one project for its entire lifetime. Navigation creates
+// a new document so late execution responses can never enter another project.
+const projectId = new URL(window.location.href).searchParams.get('project');
+const pendingActions = new Set<Promise<void>>();
+let navigating = false;
+let leavingProject = false;
+let projectsLoading = false;
 let current: Snapshot | undefined;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 const drafts = new Map<string, Draft>();
@@ -124,8 +132,20 @@ function readProof(value: unknown): Proof {
   if (typeof value.revision !== 'number' || !Number.isSafeInteger(value.revision) || typeof value.diagnostics !== 'string' || typeof value.durationMs !== 'number' || (typeof value.version !== 'string' && value.version !== null)) throw new Error('Invalid proof metadata.');
   return { status, revision: value.revision, diagnostics: value.diagnostics, durationMs: value.durationMs, version: value.version };
 }
+function readProject(value: unknown): ProjectSummary {
+  if (typeof value !== 'object' || value === null || !('id' in value) || typeof value.id !== 'string' || !value.id || !('title' in value) || typeof value.title !== 'string' || !('createdAt' in value) || typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt)) || !('updatedAt' in value) || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))) throw new Error('Invalid project response.');
+  return { id: value.id, title: value.title, createdAt: value.createdAt, updatedAt: value.updatedAt };
+}
+function projectPath(path: string): string {
+  if (!projectId) throw new Error('Open a project before editing or running its notebook.');
+  const url = new URL(path, window.location.origin);
+  url.searchParams.set('project', projectId);
+  return `${url.pathname}${url.search}`;
+}
 function receive(value: unknown): void {
-  if (typeof value !== 'object' || value === null || !('workspace' in value) || !('proof' in value) || !('leanSource' in value) || !('conversions' in value) || typeof value.leanSource !== 'string' || !Array.isArray(value.conversions)) throw new Error('Invalid workspace response.');
+  if (typeof value !== 'object' || value === null || !('project' in value) || !('workspace' in value) || !('proof' in value) || !('leanSource' in value) || !('conversions' in value) || typeof value.leanSource !== 'string' || !Array.isArray(value.conversions)) throw new Error('Invalid workspace response.');
+  const project = readProject(value.project);
+  if (project.id !== projectId) throw new Error('The update belongs to a different project.');
   const workspace = parseWorkspace(value.workspace), proof = readProof(value.proof);
   const conversions = value.conversions.map((item: unknown): Conversion => {
     if (typeof item !== 'object' || item === null || !('id' in item) || !('status' in item) || !('reason' in item) || typeof item.id !== 'string' || typeof item.reason !== 'string' || (item.status !== 'generated' && item.status !== 'attached' && item.status !== 'unformalized')) throw new Error('Invalid conversion response.');
@@ -136,7 +156,8 @@ function receive(value: unknown): void {
   if (proof.revision !== workspace.revision) throw new Error('Proof revision mismatch.');
   if (current && workspace.revision < current.workspace.revision) return;
   const previous = current;
-  current = { workspace, proof, leanSource: value.leanSource, conversions, jupyter: parseJupyterState('jupyter' in value ? value.jupyter : { status: 'stopped', session: null, diagnostics: '', runningId: null, results: [] }) };
+  current = { project, workspace, proof, leanSource: value.leanSource, conversions, jupyter: parseJupyterState('jupyter' in value ? value.jupyter : { status: 'stopped', session: null, diagnostics: '', runningId: null, results: [] }) };
+  document.body.dataset.projectOpen = 'true';
   const reconciled = reconcileDrafts(drafts, workspace.blocks, discarding);
   drafts.clear();
   for (const [id, draft] of reconciled.active) drafts.set(id, draft);
@@ -155,13 +176,19 @@ function receive(value: unknown): void {
     }
   }
 }
-async function requestAction(action: Action): Promise<void> {
+function requestAction(action: Action): Promise<void> {
+  const operation = performAction(action);
+  pendingActions.add(operation);
+  void operation.finally(() => pendingActions.delete(operation)).catch(() => {});
+  return operation;
+}
+async function performAction(action: Action): Promise<void> {
   try {
-    const response = await fetch('/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(action), signal: AbortSignal.timeout(10_000) });
+    const response = await fetch(projectPath('/api/action'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(action), signal: AbortSignal.timeout(10_000) });
     if (!response.ok) {
       const failure: unknown = await response.json();
       if (response.status === 409) {
-        const latest = await fetch('/api/state', { signal: AbortSignal.timeout(10_000) });
+        const latest = await fetch(projectPath('/api/state'), { signal: AbortSignal.timeout(10_000) });
         if (latest.ok) receive(await latest.json());
       }
       throw new Error(typeof failure === 'object' && failure !== null && 'error' in failure && typeof failure.error === 'string' ? failure.error : 'Could not save this change.');
@@ -249,18 +276,18 @@ async function saveTitle(): Promise<boolean> {
   render(); updateSaveState();
   return success;
 }
-async function flushEdits(): Promise<void> {
+async function flushEdits(operation = 'running the workspace'): Promise<void> {
   while (drafts.size || saving.size || titleDirty || titleSaving) {
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
     const activeSaves = [...saving.values(), ...(titleSaving ? [titleSaving] : [])];
-    if ((await Promise.all(activeSaves)).some(success => !success)) throw new Error('Save your changes before running the workspace.');
+    if ((await Promise.all(activeSaves)).some(success => !success)) throw new Error(`Save your changes before ${operation}.`);
     // Formal attachments and title changes guard the whole revision, so each
     // save must observe the revision produced by the preceding save.
     for (const id of new Set([...drafts.keys(), ...saving.keys()])) {
-      if (!await saveBlock(id)) throw new Error('Save your changes before running the workspace.');
+      if (!await saveBlock(id)) throw new Error(`Save your changes before ${operation}.`);
     }
-    if (!await saveTitle()) throw new Error('Save your changes before running the workspace.');
+    if (!await saveTitle()) throw new Error(`Save your changes before ${operation}.`);
   }
 }
 function changeBlock(id: string, field: DraftField, value: string): void {
@@ -692,7 +719,7 @@ function renderJupyter(): void {
   }
 }
 async function pythonRequest(path: string, payload: unknown): Promise<void> {
-  const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(180_000) });
+  const response = await fetch(projectPath(path), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(180_000) });
   const body: unknown = await response.json();
   if (!response.ok) throw new Error(typeof body === 'object' && body !== null && 'error' in body && typeof body.error === 'string' ? body.error : 'The Python request could not finish.');
   receive(body);
@@ -766,6 +793,7 @@ function render(): void {
   element('proof-summary', HTMLDivElement).setAttribute('aria-live', 'polite');
 }
 function openAdd(kind?: Block['kind']): void {
+  if (!current || navigating) return;
   if (document.querySelector('dialog[open]')) return;
   element('new-title', HTMLInputElement).value = '';
   if (kind) { const option = element('add-form', HTMLFormElement).querySelector<HTMLInputElement>(`input[name=kind][value=${kind}]`); if (option) option.checked = true; }
@@ -822,7 +850,7 @@ function checkLean(): void {
   void (async () => {
     try {
       await flushEdits();
-      const response = await fetch('/api/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(330_000) });
+      const response = await fetch(projectPath('/api/check'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(330_000) });
       if (!response.ok) {
         const failure: unknown = await response.json();
         throw new Error(typeof failure === 'object' && failure !== null && 'error' in failure && typeof failure.error === 'string' ? failure.error : 'The check could not finish.');
@@ -852,20 +880,40 @@ window.addEventListener('resize', sizeEditors);
 switchTab('notebook'); saveState('saved');
 let events: EventSource | undefined;
 async function connectWorkspace(): Promise<void> {
+  if (!projectId) return;
+  events?.close();
   try {
     const response = await fetch('/api/health', { signal: AbortSignal.timeout(10_000) });
     const health: unknown = await response.json();
     if (!response.ok || typeof health !== 'object' || health === null || !('dataDirectory' in health) || typeof health.dataDirectory !== 'string') throw new Error('Could not identify the workspace for draft recovery.');
-    const key = `lemma:drafts:${health.dataDirectory}`;
-    const recovered = parseLocalDrafts(localStorage.getItem(key));
+    const key = `lemma:drafts:${health.dataDirectory}:project:${projectId}`;
+    const previousKey = `lemma:drafts:${health.dataDirectory}`;
+    const scoped = localStorage.getItem(key);
+    const legacy = projectId === 'legacy' && scoped === null ? localStorage.getItem(previousKey) : null;
+    const recovered = parseLocalDrafts(scoped ?? legacy);
+    // Only the migrated notebook inherits unscoped drafts. Write their new home
+    // before removing the old key, so an interrupted migration retains a copy.
+    if (legacy !== null) { localStorage.setItem(key, legacy); localStorage.removeItem(previousKey); }
     for (const [id, draft] of recovered.drafts) drafts.set(id, draft);
     for (const [id, draft] of recovered.recoveries) recoveries.set(id, draft);
     for (const [id, patch] of recovered.proposalPatches) proposalPatches.set(id, patch);
     if (recovered.title) { element('project-title', HTMLTextAreaElement).value = recovered.title.value; titleBase = recovered.title.base; titleDirty = true; }
     storageKey = key;
   } catch (error) { notify(error instanceof Error ? `${error.message} Saved notebook content is still available.` : 'Draft recovery is unavailable in this browser.', true); }
+  try {
+    const response = await fetch(projectPath('/api/state'), { signal: AbortSignal.timeout(10_000) });
+    const value: unknown = await response.json();
+    if (!response.ok) throw new Error(typeof value === 'object' && value !== null && 'error' in value && typeof value.error === 'string' ? value.error : 'Could not open this project.');
+    receive(value);
+    element('export-lean', HTMLAnchorElement).href = projectPath('/api/lean');
+    text('cli-project-command', `lemma project use ${projectId}`);
+  } catch (error) {
+    showProjectError(error instanceof Error ? error.message : 'Could not open this project.');
+    await loadProjects();
+    return;
+  }
   let first = true;
-  events = new EventSource('/api/events');
+  events = new EventSource(projectPath('/api/events'));
   events.onmessage = event => {
     try {
       receive(JSON.parse(event.data)); text('connection-text', 'Live · synced locally'); element('connection-dot', HTMLElement).classList.remove('offline');
@@ -875,12 +923,98 @@ async function connectWorkspace(): Promise<void> {
   events.onerror = () => { text('connection-text', 'Reconnecting…'); element('connection-dot', HTMLElement).classList.add('offline'); };
   void inspectPython();
 }
-void connectWorkspace();
+function showProjectError(message: string): void {
+  const error = element('project-list-error', HTMLParagraphElement);
+  error.textContent = message; error.hidden = false;
+}
+async function loadProjects(): Promise<void> {
+  if (projectsLoading) return;
+  projectsLoading = true;
+  button('refresh-projects').disabled = true;
+  const list = element('project-list', HTMLDivElement);
+  list.setAttribute('aria-busy', 'true');
+  try {
+    const response = await fetch('/api/projects', { signal: AbortSignal.timeout(10_000) });
+    const value: unknown = await response.json();
+    if (!response.ok || typeof value !== 'object' || value === null || !('projects' in value) || !Array.isArray(value.projects)) throw new Error('Could not load projects. Check that the local Lemma service is running, then refresh.');
+    const projects = value.projects.map(readProject).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    list.replaceChildren();
+    for (const project of projects) {
+      const link = document.createElement('a');
+      link.className = 'project-entry'; link.dataset.projectId = project.id;
+      link.href = `/?project=${encodeURIComponent(project.id)}`;
+      const date = new Date(project.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+      link.innerHTML = `<span class="project-entry-icon" aria-hidden="true"><svg class="icon"><use href="#icon-notebook"/></svg></span><span class="project-entry-copy"><strong>${escape(project.title)}</strong><span>${escape(project.id)}</span></span><span class="project-entry-date">${escape(date)}</span><svg class="icon project-entry-arrow" aria-hidden="true"><use href="#icon-arrow"/></svg>`;
+      list.append(link);
+    }
+    text('project-list-caption', projects.length ? `${projects.length} saved ${projects.length === 1 ? 'project' : 'projects'} · open one to continue` : 'A blank page begins with a project.');
+    element('projects-empty', HTMLDivElement).hidden = projects.length > 0;
+  } catch (error) {
+    showProjectError(error instanceof Error ? error.message : 'Could not load projects.');
+    text('project-list-caption', 'Your saved work is kept on this Mac.');
+  } finally {
+    projectsLoading = false; button('refresh-projects').disabled = false;
+    list.setAttribute('aria-busy', 'false');
+  }
+}
+async function goHome(): Promise<void> {
+  if (navigating) return;
+  navigating = true;
+  for (const home of document.querySelectorAll<HTMLButtonElement>('[data-project-home]')) home.disabled = true;
+  try {
+    await Promise.all([...pendingActions]);
+    await flushEdits('leaving this project');
+    persistDrafts();
+    if ((recoveries.size || proposalPatches.size) && (!storageKey || storageFailure)) throw new Error('Your drafts could not be retained in this browser. Keep this project open until they are saved or discarded.');
+    leavingProject = true;
+    window.location.assign('/');
+  } catch (error) {
+    notify(error instanceof Error ? error.message : 'Save your changes before leaving this project.', true);
+    navigating = false;
+    for (const home of document.querySelectorAll<HTMLButtonElement>('[data-project-home]')) home.disabled = false;
+  }
+}
+for (const home of document.querySelectorAll<HTMLElement>('[data-project-home],.sidebar .brand')) home.addEventListener('click', event => { event.preventDefault(); void goHome(); });
+function openCreateProject(): void {
+  element('create-project-name', HTMLInputElement).value = '';
+  element('create-project-error', HTMLParagraphElement).hidden = true;
+  element('create-project-dialog', HTMLDialogElement).showModal();
+  element('create-project-name', HTMLInputElement).focus();
+}
+for (const id of ['new-project-button', 'first-project-button']) button(id).addEventListener('click', openCreateProject);
+button('close-create-project').addEventListener('click', () => element('create-project-dialog', HTMLDialogElement).close());
+button('refresh-projects').addEventListener('click', () => { element('project-list-error', HTMLParagraphElement).hidden = true; void loadProjects(); });
+element('create-project-form', HTMLFormElement).addEventListener('submit', event => {
+  event.preventDefault();
+  const title = element('create-project-name', HTMLInputElement).value.trim();
+  if (!title || button('create-project-submit').disabled) return;
+  button('create-project-submit').disabled = true;
+  element('create-project-error', HTMLParagraphElement).hidden = true;
+  const form = element('create-project-form', HTMLFormElement); form.setAttribute('aria-busy', 'true');
+  void (async () => {
+    let confirmedFailure = false;
+    try {
+      const response = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title }), signal: AbortSignal.timeout(10_000) });
+      const value: unknown = await response.json();
+      if (!response.ok) { confirmedFailure = true; throw new Error(typeof value === 'object' && value !== null && 'error' in value && typeof value.error === 'string' ? value.error : 'Could not create the project.'); }
+      if (typeof value !== 'object' || value === null || !('project' in value)) throw new Error('Invalid project response. Refresh your projects before trying again.');
+      const project = readProject(value.project);
+      window.location.assign(`/?project=${encodeURIComponent(project.id)}`);
+    } catch (error) {
+      const target = element('create-project-error', HTMLParagraphElement);
+      target.textContent = confirmedFailure && error instanceof Error ? error.message : 'Could not confirm whether the project was created. Close this dialog and check your refreshed project list before trying again.'; target.hidden = false;
+      if (!confirmedFailure) await loadProjects();
+    } finally { button('create-project-submit').disabled = false; form.setAttribute('aria-busy', 'false'); }
+  })();
+});
+window.addEventListener('focus', () => { if (!current) void loadProjects(); });
+if (projectId) { text('project-list-caption', 'Opening your project…'); void connectWorkspace(); }
+else void loadProjects();
 window.addEventListener('pagehide', event => {
   persistDrafts(); events?.close(); observer.disconnect(); for (const timer of timers.values()) clearTimeout(timer);
   if (event.persisted) return;
   for (const editor of notebookEditors.values()) editor.destroy(); for (const editor of conflictPreviews.values()) editor.destroy();
   for (const { editor, baseEditor } of proposalEditors.values()) { editor.destroy(); baseEditor.destroy(); }
 });
-window.addEventListener('pageshow', event => { if (event.persisted) { for (const container of document.querySelectorAll('.block[data-id]')) observer.observe(container); void connectWorkspace(); } });
-window.addEventListener('beforeunload', event => { if (drafts.size || recoveries.size || titleDirty) event.preventDefault(); });
+window.addEventListener('pageshow', event => { if (event.persisted) { leavingProject = false; navigating = false; for (const home of document.querySelectorAll<HTMLButtonElement>('[data-project-home]')) home.disabled = false; for (const container of document.querySelectorAll('.block[data-id]')) observer.observe(container); if (projectId) void connectWorkspace(); else void loadProjects(); } });
+window.addEventListener('beforeunload', event => { if (!leavingProject && (drafts.size || recoveries.size || titleDirty || pendingActions.size || storageFailure && proposalPatches.size)) event.preventDefault(); });

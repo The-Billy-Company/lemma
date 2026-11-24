@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { dataDirectory, leanProjectDirectory } from '../src/runtime.ts';
+import { PROTOCOL_VERSION } from '../src/protocol.ts';
 import { prepareNativeProject, runCargo } from './native.mjs';
 import { applicationPath, installDesktop } from './install-desktop.mjs';
 
@@ -24,7 +25,7 @@ if (args.length > 1 || (args.length === 1 && !['--prepare', '--dev', '--help', '
   catch { /* No service is running yet; the native shell will check again. */ }
   if (response !== undefined) {
     const health = await response.json().catch(() => undefined);
-    if (!response.ok || health === null || typeof health !== 'object' || health.application !== 'lemma' || health.protocolVersion !== 1) throw new Error('Port 4317 is occupied by an incompatible service. Stop it before opening Lemma.');
+    if (!response.ok || health === null || typeof health !== 'object' || health.application !== 'lemma' || health.protocolVersion !== PROTOCOL_VERSION) throw new Error('Port 4317 is occupied by an incompatible service. Quit the running Lemma app or stop lemma serve, then reopen Lemma to start the updated service.');
     if (typeof health.dataDirectory === 'string' && health.dataDirectory !== dataDirectory) {
       throw new Error(`Lemma is already running with workspace ${health.dataDirectory}. Quit it before opening ${dataDirectory}.`);
     }
