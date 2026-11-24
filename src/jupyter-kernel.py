@@ -84,18 +84,20 @@ def execute(source, timeout, publish=True):
             clear_pending = False
         encoded = json.dumps(output, ensure_ascii=True, allow_nan=False)
         size = len(encoded)
-        if len(outputs) >= MAX_OUTPUTS or output_bytes + size > MAX_OUTPUT_BYTES:
+        indices = display_ids.get(display_id, []) if update else []
+        replaced_bytes = sum(len(json.dumps(outputs[index], ensure_ascii=True, allow_nan=False)) for index in indices)
+        next_bytes = output_bytes - replaced_bytes + size * (len(indices) if indices else 1)
+        if (not indices and len(outputs) >= MAX_OUTPUTS) or next_bytes > MAX_OUTPUT_BYTES:
             truncated = True
             return
-        if update and display_id in display_ids:
-            index = display_ids[display_id]
-            output_bytes -= len(json.dumps(outputs[index], ensure_ascii=True, allow_nan=False))
-            outputs[index] = output
+        if indices:
+            for index in indices:
+                outputs[index] = output
         else:
             if display_id:
-                display_ids[display_id] = len(outputs)
+                display_ids.setdefault(display_id, []).append(len(outputs))
             outputs.append(output)
-        output_bytes += size
+        output_bytes = next_bytes
         dirty = True
 
     while not (reply is not None and idle):

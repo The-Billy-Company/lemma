@@ -98,6 +98,19 @@ test('real Jupyter shares variables, emits plots and errors, interrupts, restart
   assert.equal(replaced.outputs.length, 1);
   assert.match(plain(replaced), /after/);
   assert.doesNotMatch(plain(replaced), /before/);
+  const fullOutput = await kernel.execute('from IPython.display import display\nfor i in range(96):\n    display("before", display_id="shared" if i < 2 else None)\ndisplay("after", display_id="shared", update=True);');
+  assert.equal(fullOutput.status, 'ok', fullOutput.diagnostics);
+  assert.equal(fullOutput.outputs.length, 96);
+  assert.equal(fullOutput.diagnostics, '', 'Replacing existing displays must not consume additional output slots.');
+  for (const output of fullOutput.outputs.slice(0, 2)) {
+    assert.ok(output.output_type === 'display_data');
+    assert.equal(output.data['text/plain'], "'after'", 'Every display with the same display_id must update.');
+  }
+  const largeUpdate = await kernel.execute('handle = display("x" * 130000, display_id=True)\nhandle.update("y" * 130000)');
+  assert.equal(largeUpdate.status, 'ok', largeUpdate.diagnostics);
+  assert.equal(largeUpdate.outputs.length, 1);
+  assert.equal(largeUpdate.diagnostics, '', 'Replacement size must exclude the display being replaced.');
+  assert.equal(plain(largeUpdate), "'" + 'y'.repeat(130000) + "'");
   const clearedOutput = await kernel.execute('from IPython.display import clear_output\nprint("before")\nclear_output(wait=True)\nprint("after")');
   assert.match(plain(clearedOutput), /after/);
   assert.doesNotMatch(plain(clearedOutput), /before/);

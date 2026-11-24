@@ -271,6 +271,66 @@ for (const [name, browserType] of /** @type {const} */ ([['chromium', chromium],
       await page.keyboard.insertText(' Confirmed.');
       await eventually(async () => (await state()).workspace.blocks.find(/** @param {{id:string}} block */ block => block.id === 'agent-statement')?.content.includes('Confirmed.'), 'A recovered local draft must save normally when the connection is restored.');
 
+      await cli(['set', 'agent-statement', '--lean', 'theorem before_flush (n : Nat) : n = n := by rfl']);
+      await eventually(async () => !(await currentPage.locator('#check-lean').isDisabled()), 'Saved formal source must enable the Lean check action.');
+      let checkedSavedEdits = false;
+      await page.route('**/api/check', async route => {
+        const snapshot = await state();
+        assert.equal(snapshot.workspace.title, 'All pending edits');
+        assert.equal(snapshot.workspace.blocks.find(/** @param {{id:string}} block */ block => block.id === 'agent-statement')?.lean, 'theorem first_flush (n : Nat) : n = n := by rfl');
+        assert.equal(snapshot.workspace.blocks.find(/** @param {{id:string}} block */ block => block.id === 'human-mathematics')?.lean, 'theorem second_flush (n : Nat) : n = n := by rfl');
+        checkedSavedEdits = true;
+        await route.fulfill({ json: snapshot });
+      });
+      try {
+        await page.evaluate(() => {
+          for (const [selector, value] of /** @type {[string, string][]} */ ([
+            ['#project-title', 'All pending edits'],
+            ['.block[data-id="agent-statement"] .lean-editor', 'theorem first_flush (n : Nat) : n = n := by rfl'],
+            ['.block[data-id="human-mathematics"] .lean-editor', 'theorem second_flush (n : Nat) : n = n := by rfl'],
+          ])) {
+            const field = /** @type {HTMLTextAreaElement} */ (document.querySelector(selector));
+            field.value = value; field.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          /** @type {HTMLButtonElement} */ (document.querySelector('#check-lean')).click();
+        });
+        await eventually(async () => checkedSavedEdits, 'Save and check must flush multiple formal drafts and the title without conflicting with its own writes.');
+      } finally { await page.unroute('**/api/check'); }
+
+      /** @type {(() => void) | undefined} */ let releaseTitleSave;
+      const heldTitleSave = new Promise(resolve => { releaseTitleSave = () => resolve(undefined); });
+      let titleSaveIntercepted = false, checkedPendingEdits = false;
+      await page.route('**/api/action', async route => {
+        if (route.request().postDataJSON().type === 'title') { titleSaveIntercepted = true; await heldTitleSave; }
+        await route.continue();
+      });
+      await page.route('**/api/check', async route => {
+        const snapshot = await state();
+        assert.equal(snapshot.workspace.title, 'An already-saving title');
+        assert.equal(snapshot.workspace.blocks.find(/** @param {{id:string}} block */ block => block.id === 'human-mathematics')?.lean, 'theorem pending_flush (n : Nat) : n = n := by rfl');
+        checkedPendingEdits = true;
+        await route.fulfill({ json: snapshot });
+      });
+      try {
+        await page.evaluate(() => {
+          const title = /** @type {HTMLTextAreaElement} */ (document.querySelector('#project-title'));
+          title.value = 'An already-saving title';
+          title.dispatchEvent(new Event('input', { bubbles: true }));
+          title.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await eventually(async () => titleSaveIntercepted, 'The test must hold a title save that has already started.');
+        await page.evaluate(() => {
+          const source = /** @type {HTMLTextAreaElement} */ (document.querySelector('.block[data-id="human-mathematics"] .lean-editor'));
+          source.value = 'theorem pending_flush (n : Nat) : n = n := by rfl';
+          source.dispatchEvent(new Event('input', { bubbles: true }));
+          /** @type {HTMLButtonElement} */ (document.querySelector('#check-lean')).click();
+        });
+        releaseTitleSave?.();
+        await eventually(async () => checkedPendingEdits, 'Save and check must await an active title save before starting another revision-guarded write.');
+      } finally {
+        releaseTitleSave?.(); await page.unroute('**/api/action'); await page.unroute('**/api/check');
+      }
+
       await cli(['add', 'text', 'Limit guard', '--content', 'A valid saved thought.']);
       const limitBlock = page.locator('.block[data-id="limit-guard"]');
       const limitEditor = limitBlock.locator('.tiptap[contenteditable="true"]');

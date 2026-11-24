@@ -251,8 +251,16 @@ async function saveTitle(): Promise<boolean> {
 }
 async function flushEdits(): Promise<void> {
   while (drafts.size || saving.size || titleDirty || titleSaving) {
-    const results = await Promise.all([...new Set([...drafts.keys(), ...saving.keys()])].map(saveBlock).concat(saveTitle()));
-    if (results.some(success => !success)) throw new Error('Save your changes before running the workspace.');
+    for (const timer of timers.values()) clearTimeout(timer);
+    timers.clear();
+    const activeSaves = [...saving.values(), ...(titleSaving ? [titleSaving] : [])];
+    if ((await Promise.all(activeSaves)).some(success => !success)) throw new Error('Save your changes before running the workspace.');
+    // Formal attachments and title changes guard the whole revision, so each
+    // save must observe the revision produced by the preceding save.
+    for (const id of new Set([...drafts.keys(), ...saving.keys()])) {
+      if (!await saveBlock(id)) throw new Error('Save your changes before running the workspace.');
+    }
+    if (!await saveTitle()) throw new Error('Save your changes before running the workspace.');
   }
 }
 function changeBlock(id: string, field: DraftField, value: string): void {

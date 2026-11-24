@@ -448,7 +448,12 @@ async function main(): Promise<void> {
       const workspace = await send({ type: 'add', kind: 'python', title: parsed.options.get('title') ?? (path === '-' ? 'Stdin' : basename(path, extname(path))), python }, parsed, true, parsed.flags.has('json'));
       const block = workspace.blocks.at(-1);
       if (!block) throw new Error('Server did not retain the submitted Python block.');
-      await runPython(workspace, block.id, parsed.flags.has('json'));
+      try {
+        await runPython(workspace, block.id, parsed.flags.has('json'));
+      } catch (error) {
+        if (error instanceof CliError) Object.assign(error.details, { retainedBlockId: block.id, publishedRevision: workspace.revision });
+        throw error;
+      }
       return;
     }
     case 'python': case 'jupyter': case 'jupy': {

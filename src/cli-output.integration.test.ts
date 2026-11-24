@@ -160,3 +160,51 @@ test('invalid proof revisions cannot overwrite an existing checked export', { ti
   assert.equal(await readFile(file, 'utf8'), retained);
   assert.equal(sourceReads, 0);
 });
+
+test('run reports its retained cell after execution conflicts or disconnects so it can be retried without publishing again', { timeout: 10_000 }, async context => {
+  let workspace = initialWorkspace();
+  let failure: 'busy' | 'revision' | 'disconnect' | undefined;
+  const source = 'print(42)\n';
+  const { directory, run } = await mockCli(context, async (request, response) => {
+    if (request.url === '/api/action') {
+      workspace = applyAction(workspace, parseAction(await jsonBody(request)));
+      send(response, { workspace });
+      return;
+    }
+    if (request.url === '/api/state') { send(response, { workspace }); return; }
+    if (request.url !== '/api/jupyter/run') throw new Error(`Unexpected request: ${request.url}`);
+    const input = await jsonBody(request) as { id: string; revision: number };
+    assert.equal(input.revision, workspace.revision);
+    if (failure === 'disconnect') { response.destroy(); return; }
+    if (failure) {
+      response.writeHead(409, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ error: failure === 'busy' ? 'Jupyter is busy.' : 'Workspace changed before execution.' }));
+      return;
+    }
+    send(response, {
+      workspace, jupyter: {
+        status: 'idle', session: 'retry-session', runningId: null, diagnostics: '',
+        results: [{ id: input.id, source, revision: workspace.revision, session: 'retry-session', status: 'ok', executionCount: 1, durationMs: 1, diagnostics: '', outputs: [] }],
+      },
+    });
+  });
+  const file = join(directory, 'Retained.py');
+  await writeFile(file, source);
+  for (const mode of ['busy', 'revision', 'disconnect'] as const) {
+    failure = mode;
+    const failed = await run(['run', file, '--json']);
+    assert.equal(failed.code, mode === 'disconnect' ? 1 : 2, failed.stderr);
+    assert.equal(failed.stdout, '');
+    const error = JSON.parse(failed.stderr);
+    assert.equal(error.code, mode === 'disconnect' ? 'connection_failed' : 'conflict');
+    assert.equal(error.publishedRevision, workspace.revision);
+    assert.equal(error.retainedBlockId, workspace.blocks.at(-1)?.id);
+    assert.equal(workspace.blocks.find(block => block.id === error.retainedBlockId)?.python, source);
+    const count = workspace.blocks.length;
+    failure = undefined;
+    const retried = await run(['python', error.retainedBlockId, '--json']);
+    assert.equal(retried.code, 0, retried.stderr);
+    assert.equal(JSON.parse(retried.stdout).jupyter.results[0].status, 'ok');
+    assert.equal(workspace.blocks.length, count, 'Recovery executes the retained cell without publishing a duplicate.');
+  }
+});

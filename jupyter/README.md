@@ -26,6 +26,8 @@ lemma python --all --json
 
 `run` publishes a new cell before executing it. `add` and `set` save source without running it. `python <id>` executes one existing cell using the current kernel variables. `python` or `python --all` executes every block containing Python source in notebook order, stopping on the first failure. Any mathematical block can carry Python source through `--python` or `--python-file`, just as it can carry Lean source. Relative input paths resolve from the CLI's working directory.
 
+If execution cannot start or its connection fails after publication, `run --json` reports `retainedBlockId` and `publishedRevision` when available. Inspect the current workspace and results, then retry with `lemma python <retainedBlockId>` if needed. Submitting `run` again would publish another cell.
+
 Execution commands with `--json` write one JSON snapshot containing the workspace and Jupyter state. Results include cell id, source, revision, session, execution count, status, duration, and structured Jupyter outputs. Failed or unavailable execution returns a nonzero exit status while preserving published source and outputs. `status --json` lets an agent read results produced in the app. `jupyter` and `jupy` are aliases for `python`.
 
 Read the current source before changing a collaborator's cell. Execution requests use the workspace revision to reject changes made while a request is being prepared. Results remain tied to the revision and session that produced them; editing cells or restarting the kernel requires rerunning affected calculations.
@@ -40,3 +42,5 @@ lemma python --restart
 The kernel starts when code is first run and retains variables between runs from either the app or CLI. There is one active execution at a time. Interrupt stops the current computation; restart starts a fresh session with empty variables. Run all rebuilds state in notebook order. Service shutdown ends the owned kernel. Python source is saved with the workspace; saved results can remain visible after the session that produced them has ended, with their session and revision recorded.
 
 Code runs in the workspace data directory. Use absolute paths when accessing files elsewhere. Cells run for up to 120 seconds by default; `LEMMA_JUPYTER_TIMEOUT_MS` sets another timeout from 100 to 3,600,000 milliseconds. A timeout first interrupts the cell and stops the kernel if it cannot recover. Output limits are reported in cell diagnostics; older outputs may be cleared to keep saved results bounded while retaining their execution metadata.
+
+Long executions, including a sequence of cells run with `--all`, can outlast the CLI's HTTP connection (about five minutes). Losing that connection does not stop the shared run. Inspect `lemma status --json` or follow `lemma watch --json` for its results before deciding whether to execute again.

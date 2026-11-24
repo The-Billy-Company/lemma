@@ -88,7 +88,7 @@ lemma watch --after 12 --once --timeout 60 --json
 
 Only saved changes appear in CLI reads and watches. The app saves block edits after you pause typing; title edits save when committed or when the field loses focus. Unsaved browser drafts are local to that browser.
 
-To verify an exact revision, use `lemma lean --check --if-revision <n> --json`. `compile` checks the revision containing its submitted block and reports a conflict if the workspace changes first. A failed or interrupted check retains the block; inspect it before submitting another `compile`. JSON errors after publishing include `retainedBlockId` and `publishedRevision` when available. When combining `--check` with `--out`, the exported source comes from the checked snapshot.
+To verify an exact revision, use `lemma lean --check --if-revision <n> --json`. `compile` checks the revision containing its submitted block and reports a conflict if the workspace changes first. A failed or interrupted check retains the block; inspect it before submitting another `compile`. JSON errors after publishing with `compile` or `run` include `retainedBlockId` and `publishedRevision` when available. When combining `--check` with `--out`, the exported source comes from the checked snapshot.
 
 ## Local development
 
