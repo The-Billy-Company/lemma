@@ -63,7 +63,7 @@ Before starting a service, the shell checks its bounded `/api/health` response. 
 
 For an owned service, the shell retains its only stdin pipe writer. Normal Quit or closing the main window returns from the Tauri event loop, closes that pipe, and reaps the child. The Node service treats EOF as shutdown and cancels owned proof work. If the child does not finish within three seconds, the shell kills and reaps it. Unexpected native process death also closes the operating system pipe. A service started independently with `lemma serve` is adopted without ownership and remains running when the desktop app quits.
 
-The webview has no Tauri IPC capabilities or shell permissions. Navigation stays on the loopback service. When started through the launcher, desktop service output goes to `.native/desktop.log` inside the selected data directory. Direct development bundles retain the checkout's `.native/desktop.log` fallback. One previous log is retained when it grows past 1 MiB.
+The main webview can open the system print dialog for project PDF export through Tauri's `core:webview:allow-print` capability. This permission is scoped to the main window at `http://127.0.0.1:4317`; the webview has no shell or filesystem permissions. On macOS, Tauri routes `window.print()` to the native WebKit print operation. Navigation stays on the loopback service. When started through the launcher, desktop service output goes to `.native/desktop.log` inside the selected data directory. Direct development bundles retain the checkout's `.native/desktop.log` fallback. One previous log is retained when it grows past 1 MiB.
 
 ## Checks
 

@@ -11,7 +11,18 @@
   "app": {
     "withGlobalTauri": false,
     "windows": [],
-    "security": { "capabilities": [] }
+    "security": {
+      "capabilities": [
+        {
+          "identifier": "project-pdf",
+          "description": "Allow the project view to open the system print dialog for PDF export.",
+          "local": false,
+          "remote": { "urls": ["http://127.0.0.1:4317/*"] },
+          "windows": ["main"],
+          "permissions": ["core:webview:allow-print"]
+        }
+      ]
+    }
   },
   "bundle": {
     "active": false,

@@ -711,3 +711,78 @@ dialog::backdrop { background: #253c2b40; backdrop-filter: blur(4px); }
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
   .block.is-highlighted, .block.is-updated { outline: 2px solid #acb998; outline-offset: 2px; }
 }
+
+/* A whole project becomes a single typeset article, using the locally bundled
+   Computer Modern family that also sets its equations. */
+#export-pdf { min-height: 32px; padding: 6px 10px; gap: 7px; font-size: 11px; }
+.pdf-dialog { width: min(960px, calc(100vw - 32px)); max-width: none; max-height: 90vh; padding: 0; background: #e9e9e4; border: 1px solid #d6d9ce; }
+.pdf-toolbar { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 18px 24px; border-bottom: 1px solid var(--line); background: var(--white); }
+.pdf-toolbar h2 { margin: 0; color: var(--ink); font: 500 17px/1.4 var(--sans); }
+.pdf-toolbar p { margin: 4px 0 0; color: var(--muted); font: 12px/1.5 var(--sans); }
+.pdf-toolbar .pdf-error { color: #8c3d2d; }
+.pdf-actions { display: flex; align-items: center; gap: 12px; }
+.pdf-preview { padding: 28px; overflow-x: auto; }
+.project-document { box-sizing: border-box; width: 210mm; min-height: 297mm; margin: 0 auto; padding: 24mm 22mm; background: white; color: #111; font: 11pt/1.5 KaTeX_Main, "Times New Roman", serif; text-align: left; overflow-wrap: anywhere; box-shadow: 0 2px 14px #0000000d; }
+.pdf-frontmatter { margin: 0 0 9mm; padding-bottom: 7mm; border-bottom: .5pt solid #aaa; }
+.pdf-title { margin: 0; font: 400 25pt/1.25 KaTeX_Main, "Times New Roman", serif; text-align: center; letter-spacing: 0; text-wrap: balance; }
+.pdf-contents { margin: 0 0 9mm; padding-bottom: 5mm; border-bottom: .5pt solid #ddd; }
+.pdf-contents-heading { margin: 0 0 3mm; font: 700 12pt/1.4 KaTeX_Main, "Times New Roman", serif; break-after: avoid; page-break-after: avoid; }
+.pdf-contents ol { columns: 2; column-gap: 8mm; margin: 0; padding-left: 6mm; font-size: 9.5pt; line-height: 1.5; }
+.pdf-contents li { padding-left: 1mm; margin-bottom: 1.5mm; break-inside: avoid; page-break-inside: avoid; }
+.pdf-block { margin: 0 0 6mm; }
+.pdf-block-heading { margin: 0 0 2mm; font: 700 12pt/1.4 KaTeX_Main, "Times New Roman", serif; break-after: avoid; page-break-after: avoid; }
+.pdf-content { font: inherit; text-align: justify; hyphens: auto; }
+.pdf-content p { margin: 0 0 3mm; orphans: 3; widows: 3; }
+.pdf-block[data-kind="theorem"] .pdf-content > p { font-style: italic; }
+.pdf-content h1, .pdf-content h2, .pdf-content h3, .pdf-content h4, .pdf-content h5, .pdf-content h6 { margin: 5mm 0 2mm; color: inherit; font-family: inherit; font-weight: 700; line-height: 1.3; letter-spacing: 0; break-after: avoid; page-break-after: avoid; }
+.pdf-content h1 { font-size: 17pt; }
+.pdf-content h2 { font-size: 15pt; }
+.pdf-content h3 { font-size: 13pt; }
+.pdf-content h4, .pdf-content h5, .pdf-content h6 { font-size: 11pt; }
+.pdf-content ul, .pdf-content ol { margin: 2mm 0 4mm; padding-left: 7mm; }
+.pdf-content li { margin-bottom: 1mm; }
+.pdf-content li p { margin-bottom: 1mm; }
+.pdf-content a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.pdf-content blockquote { margin: 4mm 0 4mm 6mm; padding-left: 4mm; border-left: 1pt solid #999; }
+.pdf-content hr { border: 0; border-top: .5pt solid #777; margin: 6mm 0; }
+.pdf-content code, .pdf-source, .pdf-output { font-family: "KaTeX_Typewriter", "Courier New", monospace; font-size: 9pt; }
+.pdf-content pre, .pdf-source, .pdf-output { margin: 2mm 0 4mm; padding: 3mm 4mm; border: .5pt solid #ddd; border-radius: 0; background: #fafafa; color: #111; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+.pdf-source code { font: inherit; }
+.pdf-source-section, .pdf-result { margin-top: 4mm; }
+.pdf-source-label { display: block; margin: 0 0 1mm; font: italic 9pt/1.4 KaTeX_Main, "Times New Roman", serif; break-after: avoid; page-break-after: avoid; }
+.pdf-result-note, .pdf-empty { margin: 2mm 0; color: #555; font: italic 9pt/1.45 KaTeX_Main, "Times New Roman", serif; }
+.pdf-output-image { display: block; max-width: 100%; max-height: 220mm; height: auto; object-fit: contain; margin: 4mm auto; break-inside: avoid; page-break-inside: avoid; }
+.pdf-content table, .pdf-output-html table { width: 100%; border-collapse: collapse; margin: 3mm 0; font-size: 9pt; }
+.pdf-content th, .pdf-content td, .pdf-output-html th, .pdf-output-html td { padding: 1.5mm 2mm; border-bottom: .5pt solid #ccc; text-align: left; overflow-wrap: anywhere; }
+.pdf-content thead, .pdf-output-html thead { display: table-header-group; }
+.pdf-content tr, .pdf-output-html tr { break-inside: avoid; page-break-inside: avoid; }
+.project-document .katex { font-size: 1.05em; }
+.project-document .katex-display { margin: 4mm 0; overflow: visible; break-inside: avoid; page-break-inside: avoid; }
+.project-document .pdf-math-wrap .katex-display > .katex { white-space: normal; }
+.project-document [data-type="block-math"], .pdf-output-math { break-inside: avoid; page-break-inside: avoid; }
+#pdf-print { display: none; }
+
+@media (max-width: 650px) {
+  #export-pdf { padding: 6px 8px; }
+  .topbar .save-indicator { display: none; }
+  .pdf-dialog { width: calc(100vw - 16px); max-height: 96vh; }
+  .pdf-toolbar { gap: 10px; padding: 14px; }
+  .pdf-toolbar p { max-width: 160px; font-size: 11px; }
+  .pdf-actions { gap: 5px; }
+  .pdf-actions .button { padding: 9px 10px; font-size: 11px; }
+  .pdf-preview { padding: 16px; }
+}
+
+@page {
+  size: A4 portrait;
+  margin: 24mm 22mm;
+  @bottom-center { content: counter(page); color: #555; font: 9pt KaTeX_Main, "Times New Roman", serif; }
+}
+@media print {
+  html:has(#pdf-print), body:has(#pdf-print) { background: white; color: black; margin: 0; padding: 0; }
+  body:has(#pdf-print) > :not(#pdf-print) { display: none !important; }
+  body:has(#pdf-print) dialog::backdrop { display: none; }
+  #pdf-print { display: block !important; }
+  #pdf-print .project-document { width: auto; min-height: 0; margin: 0; padding: 0; box-shadow: none; }
+  #pdf-print * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}

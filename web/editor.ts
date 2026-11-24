@@ -1,18 +1,14 @@
 import { Editor, Extension, type JSONContent } from '@tiptap/core';
-import StarterKit from '@tiptap/starter-kit';
-import { BlockMath, InlineMath } from '@tiptap/extension-mathematics';
-import { Markdown } from '@tiptap/markdown';
 import { NodeSelection, Plugin, TextSelection } from '@tiptap/pm/state';
 import { MathfieldElement } from 'mathlive';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
 import { MATH_SYMBOLS, searchSymbols } from './symbols.ts';
+import { notebookExtensions, notebookMathMacros as macros, type MathType } from './markdown.ts';
 
 MathfieldElement.fontsDirectory = '/assets/mathlive/fonts';
 MathfieldElement.soundsDirectory = null;
 
-const macros = { '\\R': '\\mathbb{R}', '\\N': '\\mathbb{N}', '\\Z': '\\mathbb{Z}', '\\Q': '\\mathbb{Q}', '\\C': '\\mathbb{C}' };
-type MathType = 'inlineMath' | 'blockMath';
 interface EquationRequest { latex: string; type: MathType; apply: (latex: string, type: MathType) => void; finish: () => void }
 
 function makeButton(label: string, action: () => void, className = 'editor-button'): HTMLButtonElement {
@@ -148,10 +144,7 @@ export class NotebookEditor {
     host.append(toolbar, this.visual, this.source, this.limitStatus);
     this.editor = new Editor({
       element: this.visual, content: options.value, contentType: 'markdown',
-      extensions: [StarterKit.configure({ link: { openOnClick: false, autolink: false }, trailingNode: false }),
-        InlineMath.configure({ onClick: (_node, pos) => this.openEquation('inlineMath', pos), katexOptions: { displayMode: false, throwOnError: false, trust: false, macros } }),
-        BlockMath.configure({ onClick: (_node, pos) => this.openEquation('blockMath', pos), katexOptions: { displayMode: true, throwOnError: false, trust: false, macros } }),
-        Markdown, keyboardMath, contentLimit],
+      extensions: [...notebookExtensions((type, pos) => this.openEquation(type, pos)), keyboardMath, contentLimit],
       editorProps: {
         attributes: { 'aria-label': `${options.label} mathematics`, role: 'textbox', 'aria-multiline': 'true', spellcheck: 'true', 'data-placeholder': 'Write your mathematics. Add an equation whenever you need one…' },
         handlePaste: (_view, event) => {

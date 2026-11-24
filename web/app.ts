@@ -2,6 +2,7 @@ import { parseWorkspace, sameBlock, type Workspace, type Block, type Action, typ
 import { formalizationContexts } from '../src/formalization.ts';
 import { acknowledgeDraft, draftValues, editDraft, draftExpected, draftConflicts, rebaseDraft, hasFormalEdits, reconcileDrafts, type Draft, type DraftField, type RecoveredDraft } from './drafts.ts';
 import { NotebookEditor } from './editor.ts';
+import { createProjectDocument, prepareProjectDocument } from './pdf.ts';
 import { parseLocalDrafts, serializeLocalDrafts } from './local-drafts.ts';
 import { parseJupyterState, parseJupyterEnvironment, type JupyterState, type JupyterRun, type JupyterOutput } from '../src/jupyter-protocol.ts';
 import type { ProjectSummary } from '../src/projects.ts';
@@ -45,6 +46,8 @@ let activeTab: 'notebook' | 'jupyter' | 'lean' = 'notebook';
 let checkPending = false;
 let pythonPending = false;
 let environmentPending = false;
+let pdfPending = false;
+let pdfTitle: string | undefined;
 const visibleBlocks = new Map<string, number>();
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 const observer = new IntersectionObserver(entries => {
@@ -754,7 +757,8 @@ function render(): void {
   text('revision', `r${workspace.revision}`); text('sidebar-title', workspace.title); text('breadcrumb-title', workspace.title);
   document.querySelector<HTMLButtonElement>('.sidebar [data-tab="notebook"]')?.setAttribute('aria-label', `Notebook: ${workspace.title}`);
   if (!titleDirty) element('project-title', HTMLTextAreaElement).value = workspace.title;
-  document.title = `Lemma — ${workspace.title}`;
+  document.title = pdfTitle ?? `Lemma — ${workspace.title}`;
+  button('export-pdf').disabled = pdfPending;
   element('empty-state', HTMLDivElement).hidden = workspace.blocks.length > 0;
   button('append-block').hidden = workspace.blocks.length === 0;
   renderBlocks(workspace);
@@ -844,6 +848,56 @@ element('project-title', HTMLTextAreaElement).addEventListener('keydown', event 
   event.preventDefault(); element('project-title', HTMLTextAreaElement).blur(); void saveTitle();
 });
 element('project-title', HTMLTextAreaElement).addEventListener('change', () => { void saveTitle(); });
+button('export-pdf').addEventListener('click', () => {
+  if (!current || pdfPending) return;
+  pdfPending = true; button('export-pdf').disabled = true;
+  void (async () => {
+    const preview = element('pdf-preview', HTMLDivElement);
+    try {
+      await flushEdits('exporting the project');
+      if (!current) throw new Error('Open a project before exporting it.');
+      // Build one immutable snapshot of every block, independently of the
+      // selected tab, collapsed editors, and later collaborator updates.
+      const { workspace, jupyter } = current;
+      const article = createProjectDocument(workspace, jupyter);
+      preview.replaceChildren(article);
+      const dialog = element('pdf-dialog', HTMLDialogElement);
+      element('pdf-error', HTMLElement).hidden = true;
+      button('save-pdf').disabled = true;
+      dialog.showModal();
+      await prepareProjectDocument(article);
+      if (!dialog.open || !article.isConnected) return;
+      const printRoot = document.createElement('div'); printRoot.id = 'pdf-print';
+      printRoot.setAttribute('aria-hidden', 'true'); printRoot.append(article.cloneNode(true));
+      document.getElementById('pdf-print')?.remove(); document.body.append(printRoot);
+      pdfTitle = workspace.title; document.title = pdfTitle;
+      button('save-pdf').disabled = false;
+    } catch (error) {
+      element('pdf-dialog', HTMLDialogElement).close();
+      notify(error instanceof Error ? error.message : 'Could not prepare the project PDF.', true);
+    } finally { pdfPending = false; button('export-pdf').disabled = !current; }
+  })();
+});
+button('save-pdf').addEventListener('click', () => {
+  const printRoot = document.getElementById('pdf-print'); if (!printRoot) return;
+  const failure = element('pdf-error', HTMLElement); failure.hidden = true;
+  const printFailed = (error: unknown): void => {
+    if (document.getElementById('pdf-print') !== printRoot) return;
+    failure.textContent = error instanceof Error ? error.message : typeof error === 'string' ? error : 'Could not open the print dialog. Try again.';
+    failure.hidden = false;
+  };
+  // Tauri's macOS window.print returns a promise and opens a native sheet.
+  // Keep its document alive until the preview closes, including cancellation.
+  try {
+    void Promise.resolve(window.print()).catch(printFailed);
+  } catch (error) { printFailed(error); }
+});
+button('close-pdf').addEventListener('click', () => element('pdf-dialog', HTMLDialogElement).close());
+element('pdf-dialog', HTMLDialogElement).addEventListener('close', () => {
+  document.getElementById('pdf-print')?.remove();
+  element('pdf-preview', HTMLDivElement).replaceChildren();
+  pdfTitle = undefined; document.title = current ? `Lemma — ${current.workspace.title}` : 'Lemma — Projects';
+});
 function checkLean(): void {
   if (checkPending) return;
   checkPending = true; render();

@@ -52,7 +52,7 @@
   <div class="app">
     <header class="topbar">
       <div class="breadcrumb"><button class="mobile-brand" data-project-home aria-label="All projects" title="All projects">λ</button><button class="breadcrumb-root" data-project-home>Projects</button><span class="breadcrumb-slash" aria-hidden="true">/</span><strong id="breadcrumb-title">Untitled</strong></div>
-      <div class="topbar-right"><span id="save-indicator" class="save-indicator" data-state="saved" role="status" aria-live="polite"><svg class="icon" aria-hidden="true"><use href="#icon-check"/></svg><span id="saved-state">Saved on this Mac</span></span><button id="mobile-cli" class="icon-button" aria-label="Open command line help"><svg class="icon" aria-hidden="true"><use href="#icon-terminal"/></svg></button></div>
+      <div class="topbar-right"><span id="save-indicator" class="save-indicator" data-state="saved" role="status" aria-live="polite"><svg class="icon" aria-hidden="true"><use href="#icon-check"/></svg><span id="saved-state">Saved on this Mac</span></span><button id="export-pdf" class="button secondary" disabled><svg class="icon" aria-hidden="true"><use href="#icon-download"/></svg><span>Export PDF</span></button><button id="mobile-cli" class="icon-button" aria-label="Open command line help"><svg class="icon" aria-hidden="true"><use href="#icon-terminal"/></svg></button></div>
     </header>
     <main>
       <div class="page-heading">
@@ -120,6 +120,10 @@ lemma propose a-first-thought --content-file revision.md --explanation "Explain 
 lemma run calculation.py
 lemma python --all --json
 lemma lean --check</pre><p class="dialog-note">Add structure as the mathematics calls for it.</p></dialog>
+  <dialog id="pdf-dialog" class="pdf-dialog" aria-labelledby="pdf-dialog-title">
+    <div class="pdf-toolbar"><div><h2 id="pdf-dialog-title">Export PDF</h2><p>Choose Save as PDF in the print dialog.</p><p id="pdf-error" class="pdf-error" role="alert" hidden></p></div><div class="pdf-actions"><button id="save-pdf" class="button primary">Print / Save PDF</button><button id="close-pdf" class="icon-button" aria-label="Close PDF preview">×</button></div></div>
+    <div id="pdf-preview" class="pdf-preview"></div>
+  </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

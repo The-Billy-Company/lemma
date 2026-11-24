@@ -64,6 +64,10 @@ Every notebook read, edit, Lean check, and Python operation requires a project. 
 
 New installations store projects outside the package: `~/Library/Application Support/Lemma` on macOS, `$XDG_DATA_HOME/lemma` (or `~/.local/share/lemma`) on Linux, and `%LOCALAPPDATA%\Lemma` on Windows. `LEMMA_DATA_DIR` selects another data directory. Projects live in `projects/<id>/` beneath it. An existing checkout's `data/` remains the data root when running that checkout or linking it for development. An older `workspace.json` and its saved outputs are copied into the saved project `legacy` on first start; the original files are preserved. Select it with `lemma project use legacy`.
 
+## Project PDF export
+
+Open a project and choose **Export PDF** from any view to preview the entire project as one document. **Print / Save PDF** opens the system print dialog; choose **Save as PDF** to save it. The export uses LaTeX-style typography and includes every block in order, with typeset equations, attached Python and Lean source, and saved Python figures and results. Pending edits are saved first; out-of-date results stay labeled, and exporting never runs code.
+
 ## CLI collaboration
 
 Agents run outside Lemma and work alongside you through the CLI. Choose a project with `lemma project use <id>` before collaborating, or pin `LEMMA_PROJECT` for parallel work. Read `lemma status --json` for the complete workspace, proof status, generated Lean source, and conversion details. State envelopes include the project identity. `lemma get <id> --json` returns one block, its project, and workspace revision; without `--json`, it prints the block's contents.
