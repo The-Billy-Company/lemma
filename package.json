@@ -26,7 +26,8 @@
     "lean/Checks/",
     "lean/README.md",
     "jupyter/requirements.txt",
-    "jupyter/README.md"
+    "jupyter/README.md",
+    "skills/lemma/"
   ],
   "scripts": {
     "postinstall": "node tools/postinstall.mjs",

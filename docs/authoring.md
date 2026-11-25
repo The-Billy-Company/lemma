@@ -96,6 +96,26 @@ At the HTTP action boundary, a guarded field edit is shaped like this:
 
 Use the actual prior content and revision; this example's placeholder intentionally will not match arbitrary notebook text. `ifRevision` is also supported for compatibility. Proposal actions carry the exact base block plus their patch and explanation; prefer the CLI to assemble this contract.
 
+## Explain alongside the mathematics
+
+Write so the notebook teaches as well as states. Keep each definition, theorem, or algorithm precise, and place a `text` block titled `In plain words: <topic>` directly after it. The explanation:
+
+- names each symbol in everyday terms before relying on it;
+- gives an analogy whose structure matches the mathematics, not only its topic;
+- works one example with concrete numbers;
+- says in a sentence or two why the result holds, and what breaks, and where, when a hypothesis fails;
+- connects to the next block or to an open question.
+
+When a computation makes the claim visible, attach a short Python demonstration to the explanation and run it so its output appears in both views. A demonstration illustrates the claim; it does not replace the statement or its Lean proof.
+
+Add the explanation, position it after its block, and run its demonstration. Use the returned ID:
+
+```sh
+lemma add text 'In plain words: layers' --content-file layers.md --python-file layers.py --json
+lemma move in-plain-words-layers --before <next-block-id> --json
+lemma python in-plain-words-layers --json
+```
+
 ## Link formal work and experiments
 
 An agent can attach a Lean interpretation of your accepted mathematics:

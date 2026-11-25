@@ -1,0 +1,13 @@
+line-length = 100
+
+[format]
+docstring-code-format = true
+
+[lint]
+select = ["E", "W", "F", "I", "UP", "B", "S", "C4", "PT", "SIM", "RUF", "PTH", "TC", "ASYNC", "FURB", "DTZ", "PERF", "RET", "TD", "FIX", "TRY", "EM", "N", "PYI002", "PYI003", "PYI004", "PYI005", "PYI006", "PYI007", "PYI008", "PYI010", "PYI011", "PYI014", "PYI015", "PYI017", "PYI035", "PYI048", "PYI056"]
+ignore = ["E501"]
+
+[lint.isort]
+force-sort-within-sections = true
+lines-after-imports = 2
+combine-as-imports = true

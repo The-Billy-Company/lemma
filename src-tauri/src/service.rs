@@ -33,8 +33,16 @@ impl RuntimeConfig {
             .map(|contents| contents.join("Resources"));
         if let Some(resources) = resources {
             match fs::read_to_string(resources.join("runtime.json")) {
-                Ok(source) => return Self::from_json(&source, Some(&resources)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Ok(source) => {
+                    let mut runtime = Self::from_json(&source, Some(&resources))?;
+                    if runtime.data_directory.is_none() {
+                        runtime.data_directory = Some(macos_user_data_directory(
+                            std::env::var_os("HOME").map(PathBuf::from),
+                        )?);
+                    }
+                    return Ok(runtime);
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {},
                 Err(error) => return Err(error),
             }
         }
@@ -50,6 +58,12 @@ impl RuntimeConfig {
             runtime.workspace_root = resources.join(&runtime.workspace_root);
         }
         runtime.workspace_root = normalized_absolute_path(&runtime.workspace_root)?;
+        if !runtime.node_path.is_absolute() {
+            let resources = resources.ok_or_else(|| {
+                io::Error::other("The embedded nodePath must be an absolute path.")
+            })?;
+            runtime.node_path = resources.join(&runtime.node_path);
+        }
         runtime.node_path = normalized_absolute_path(&runtime.node_path)?;
         runtime.data_directory = runtime
             .data_directory
@@ -65,6 +79,13 @@ impl RuntimeConfig {
     }
 }
 
+fn macos_user_data_directory(home: Option<PathBuf>) -> io::Result<PathBuf> {
+    let home = home.ok_or_else(|| {
+        io::Error::other("HOME is required to locate the packaged app's data directory.")
+    })?;
+    normalized_absolute_path(&home.join("Library/Application Support/Lemma"))
+}
+
 fn normalized_absolute_path(path: &Path) -> io::Result<PathBuf> {
     if !path.is_absolute() {
         return Err(io::Error::other(format!(
@@ -75,12 +96,12 @@ fn normalized_absolute_path(path: &Path) -> io::Result<PathBuf> {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::CurDir => {}
+            Component::CurDir => {},
             Component::ParentDir => {
                 if !normalized.pop() {
                     return Err(io::Error::other("A runtime path goes above its root."));
                 }
-            }
+            },
             component => normalized.push(component.as_os_str()),
         }
     }
@@ -120,7 +141,7 @@ fn matches_health(value: &Health, root: &Path, data_directory: Option<&Path>) ->
         && match (data_directory, value.data_directory.as_deref()) {
             (Some(expected), Some(actual)) => {
                 normalized_absolute_path(actual).is_ok_and(|actual| actual == expected)
-            }
+            },
             _ => value.workspace_root == root,
         }
         && value.pid > 0
@@ -256,12 +277,12 @@ impl Backend {
             }
             match health(&runtime.workspace_root, data_directory.as_deref()) {
                 Ok(true) => return Ok(backend),
-                Ok(false) => {}
+                Ok(false) => {},
                 Err(error)
                     if matches!(
                         error.kind(),
                         io::ErrorKind::ConnectionReset | io::ErrorKind::WouldBlock
-                    ) => {}
+                    ) => {},
                 Err(error) => return Err(error),
             }
             if Instant::now() >= deadline {
@@ -289,7 +310,7 @@ impl Backend {
                     let _ = child.kill();
                     let _ = child.wait();
                     return;
-                }
+                },
             }
         }
     }
@@ -337,22 +358,64 @@ mod tests {
             installed.lean_project_root.as_deref(),
             Some(Path::new("/user/lean"))
         );
+        fs::write(
+            resources.join("runtime.json"),
+            r#"{"workspaceRoot":"app","nodePath":"node"}"#,
+        )?;
+        let portable = RuntimeConfig::load_for_executable(&executable, embedded)?;
+        assert_eq!(portable.workspace_root, resources.join("app"));
+        assert_eq!(portable.node_path, resources.join("node"));
+        let default_data = macos_user_data_directory(std::env::var_os("HOME").map(PathBuf::from))?;
+        assert_eq!(portable.data_directory.as_ref(), Some(&default_data));
+        assert_eq!(portable.lean_project_root, None);
+        let relocated_contents = directory.join("Applications/Lemma.app/Contents");
+        fs::create_dir_all(relocated_contents.parent().unwrap())?;
+        fs::rename(&contents, &relocated_contents)?;
+        let relocated =
+            RuntimeConfig::load_for_executable(&relocated_contents.join("MacOS/Lemma"), embedded)?;
+        assert_eq!(
+            relocated.workspace_root,
+            relocated_contents.join("Resources/app")
+        );
+        assert_eq!(
+            relocated.node_path,
+            relocated_contents.join("Resources/node")
+        );
+        assert_eq!(relocated.data_directory.as_ref(), Some(&default_data));
+        let resources = relocated_contents.join("Resources");
         fs::write(resources.join("runtime.json"), "invalid JSON")?;
-        assert!(RuntimeConfig::load_for_executable(&executable, embedded).is_err());
+        assert!(
+            RuntimeConfig::load_for_executable(&relocated_contents.join("MacOS/Lemma"), embedded)
+                .is_err()
+        );
         fs::remove_dir_all(directory)?;
         Ok(())
     }
 
     #[test]
-    fn runtime_requires_absolute_paths_and_normalizes_bundle_locations() -> io::Result<()> {
-        assert!(
-            RuntimeConfig::from_json(r#"{"workspaceRoot":"app","nodePath":"/node"}"#, None,)
-                .is_err()
+    fn packaged_data_directory_uses_the_current_user_and_requires_an_absolute_home()
+    -> io::Result<()> {
+        assert_eq!(
+            macos_user_data_directory(Some(PathBuf::from("/Users/mathematician")))?,
+            Path::new("/Users/mathematician/Library/Application Support/Lemma")
         );
+        assert!(macos_user_data_directory(None).is_err());
+        assert!(macos_user_data_directory(Some(PathBuf::from("relative-home"))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_requires_absolute_paths_and_normalizes_bundle_locations() -> io::Result<()> {
         for source in [
+            r#"{"workspaceRoot":"app","nodePath":"/node"}"#,
             r#"{"workspaceRoot":"/app","nodePath":"node"}"#,
+        ] {
+            assert!(RuntimeConfig::from_json(source, None).is_err());
+        }
+        for source in [
             r#"{"workspaceRoot":"/app","nodePath":"/node","dataDirectory":"data"}"#,
             r#"{"workspaceRoot":"/app","nodePath":"/node","leanProjectRoot":"lean"}"#,
+            r#"{"workspaceRoot":"/app","nodePath":"../../node"}"#,
         ] {
             assert!(RuntimeConfig::from_json(source, Some(Path::new("/Resources"))).is_err());
         }
@@ -362,6 +425,11 @@ mod tests {
         )?;
         assert_eq!(runtime.workspace_root, Path::new("/Resources/app"));
         assert_eq!(runtime.node_path, Path::new("/node"));
+        let portable = RuntimeConfig::from_json(
+            r#"{"workspaceRoot":"app","nodePath":"bin/../node"}"#,
+            Some(Path::new("/Resources")),
+        )?;
+        assert_eq!(portable.node_path, Path::new("/Resources/node"));
         Ok(())
     }
 

@@ -1,10 +1,5 @@
 # Working in this repository
 
-## Shared mathematical workspace
-
-- Agents collaborate with the user as external CLI clients; Lemma does not host agents. Read the live workspace through `lemma status --json` or `lemma get <id> --json`, and use `lemma watch --json` to observe saved changes.
-- When a mutation depends on a snapshot, pass its revision with `--if-revision`. On a conflict, read the current state and reconcile before submitting again.
-
 ## Scope and authority
 
 - Use the requested outcome and applicable repository guidance to define the scope. Read the relevant local documentation and existing implementation before choosing tools or changing behavior.
@@ -33,3 +28,5 @@
 - All notebook operations belong to a saved project. Use `lemma project list` and `lemma project use <id>` once; subsequent commands remember that choice independently of the app's open project. For parallel agents, pin `LEMMA_PROJECT=<id>` or use `--project <id>` so another terminal's selection cannot redirect work.
 - Python/Jupyter and Lean are both supported working media. Choose the one that fits the mathematical task. See `jupyter/README.md` for shared Python execution and `lean/README.md` for Lean.
 - Read `lemma status --json` before editing. Run Python with `lemma python <id> --json` or publish a file with `lemma run <file> --json`. Python variables belong to the shared kernel; coordinate interruption and restart, and check result revision and session before relying on outputs.
+- Explain the mathematics alongside it. Follow each definition, theorem, or algorithm with a plain-language text block: what the symbols mean, a fitting analogy, a worked example with concrete numbers, and what breaks when a hypothesis fails. Attach and run a short Python demonstration when a computation makes the claim visible. See "Explain alongside the mathematics" in `docs/authoring.md`.
+- Read one block with `lemma get <id> --json`, guard edits with `--if-revision <revision>`, and reread on conflict. Follow saved edits and execution updates with `lemma watch --json`; use `--after <revision> --once --timeout <seconds>` for a bounded handoff. Inspect current state before retrying a submission whose connection failed.

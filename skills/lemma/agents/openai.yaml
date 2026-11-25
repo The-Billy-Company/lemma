@@ -1,0 +1,3 @@
+interface:
+  display_name: "Lemma"
+  short_description: "Work in shared Lemma projects from any repository"

@@ -21,6 +21,20 @@ Normal launches open the installed app without running Cargo. If it is missing, 
 
 `Contents/Resources/app` holds the compiled runtime, web assets, package version, and pinned Lean project files. `Contents/Resources/runtime.json` resolves its `workspaceRoot` relative to the bundle and records the existing Node executable plus absolute default data and library directories. Environment overrides take precedence. The app remains installed independently of the npm runtime or checkout; reinstall if its recorded Node executable moves. Service identity follows the selected data directory, allowing the app to reuse a matching `lemma serve` backend from another package location.
 
+## DMG installer
+
+Build a standalone macOS disk image from this checkout:
+
+```sh
+LEMMA_DMG_NODE_ROOT=/absolute/path/to/node-distribution node tools/dmg.mjs
+```
+
+Use an official standalone Node 24+ distribution for the host architecture, with `bin/node` and `LICENSE` at that location. The packager rejects Node builds that depend on Homebrew or other external libraries. Install npm dependencies first. The build requires Rust, macOS developer tools, and a desktop session where Finder can save the installer layout.
+
+The script builds the release shell, reuses the desktop installer to stage the compiled runtime, and embeds Node and its license. Its relative resource paths remain valid after dragging the app into Applications. Project data, logs, Jupyter environments, and Lean libraries stay in the current user's data directory outside the app. Python and Lean still require their separately documented setup.
+
+The compressed, verified image is saved as `.native/releases/Lemma-<version>-macOS-<architecture>.dmg`. It contains the app, an Applications shortcut, and the custom Retina background in `src-tauri/dmg/background.png`. The source prompt is beside the image. Builds are ad-hoc signed and are not notarized. This command stages its own bundle without replacing the app in `~/Applications`.
+
 ## Native development
 
 Use `lemma desktop --dev` to build and run the shell through Cargo with two build jobs. Linked checkouts keep `runtime.json` and build products under `src-tauri`. Copied installations stage native sources, runtime configuration, and Cargo build products under the user data directory's `desktop/src-tauri` (`~/Library/Application Support/Lemma/desktop/src-tauri` on macOS), with an absolute path to the installed web assets. The shell prefers `dist/src/server.js` and falls back to `src/server.ts` in a development checkout. Prepare the runtime file before invoking Cargo directly from the repository:

@@ -72,7 +72,7 @@ Open a project and choose **Export PDF** from any view to preview the entire pro
 
 Agents run outside Lemma and work alongside you through the CLI. Choose a project with `lemma project use <id>` before collaborating, or pin `LEMMA_PROJECT` for parallel work. Read `lemma status --json` for the complete workspace, proof status, generated Lean source, and conversion details. State envelopes include the project identity. `lemma get <id> --json` returns one block, its project, and workspace revision; without `--json`, it prints the block's contents.
 
-Use the revision from a read as a precondition when writing. Every mutation accepts `--if-revision <n>` and `--json`, including `add`, `set`, `remove`, `move`, `title`, `reset`, `compile`, and `batch`:
+Use the revision from a read as a precondition when writing. Workspace mutations accept `--if-revision <n>` and `--json`, including `add`, `set`, `remove`, `move`, `title`, `reset`, `compile`, `run`, and `batch`:
 
 ```sh
 lemma get a-claim --json
@@ -82,9 +82,9 @@ lemma set a-claim --content-file claim.txt --if-revision 12 --json
 
 If someone changes the workspace first, the write returns a conflict without applying it. Read the current state, reconcile the changes, and submit against the new revision. This explicit precondition covers the whole workspace, including edits to other blocks and ordering. Commands may also protect conflicting edits to the same fields automatically.
 
-Successful JSON mutations print one state envelope, with the resulting `workspace.revision` and assigned block IDs in `workspace.blocks`. `compile --json` prints the final checked state once. Inspect `proof.status` before treating output as successful verification. JSON errors go to stderr as an object containing `error` and `code`; HTTP errors also include `status`. Conflicts exit with status 2; revision conflicts additionally include `expectedRevision` and `currentRevision`. Other failures exit with status 1. A failed Lean check still prints its state and diagnostics to stdout, so the submitted work remains inspectable. If a command loses its connection after submission, inspect the live workspace before retrying; the write may already have committed.
+Successful JSON mutations print one state envelope, with the resulting `workspace.revision` and assigned block IDs in `workspace.blocks`. `compile --json` prints the final checked state once. Inspect the typed `proof.status` or Jupyter execution results before treating a command's output as a successful verification or computation. JSON errors go to stderr as an object containing `error` and `code`; HTTP errors also include `status`. Conflicts exit with status 2; revision conflicts additionally include `expectedRevision` and `currentRevision`. Other failures exit with status 1. A failed Lean check still prints its state and diagnostics to stdout, so the submitted work remains inspectable. If a command loses its connection after submission, inspect the live workspace before retrying; the write may already have committed.
 
-Source can arrive through stdin using `--content-file -`, `--lean-file -`, or `compile -`. One command can consume stdin for only one input:
+Source can arrive through stdin using `--content-file -`, `--lean-file -`, `--python-file -`, `compile -`, or `run -`. One command can consume stdin for only one input:
 
 ```sh
 cat claim.txt | lemma set a-claim --content-file - --if-revision 12 --json
@@ -115,6 +115,21 @@ Only saved changes appear in CLI reads and watches. The app saves block edits af
 HTTP clients list or create projects with `GET /api/projects` or `POST /api/projects` with `{ "title": "My project" }`. Scope notebook endpoints using the `X-Lemma-Project: <id>` header or `?project=<id>` query parameter, including event streams and Lean exports. Missing or unknown selections fail instead of falling back to another project.
 
 To verify an exact revision, use `lemma lean --check --if-revision <n> --json`. `compile` checks the revision containing its submitted block and reports a conflict if the workspace changes first. A failed or interrupted check retains the block; inspect it before submitting another `compile`. JSON errors after publishing with `compile` or `run` include `retainedBlockId` and `publishedRevision` when available. When combining `--check` with `--out`, the exported source comes from the checked snapshot.
+
+## Agent guidance across repositories
+
+The reusable [Lemma skill](skills/lemma/SKILL.md) teaches external agents to use the shared workspace from another repository. It includes project selection, revision guards, mathematical explanations, and Python/Lean recovery. Its references are self-contained, and the skill ships with the npm package.
+
+For Codex, install the skill once at user scope. From the Lemma checkout (or installed package directory):
+
+```sh
+mkdir -p "$HOME/.agents/skills"
+ln -s "$PWD/skills/lemma" "$HOME/.agents/skills/"
+```
+
+The link follows updates to this source; keep the source directory available. If a skill already exists at the destination, inspect it before replacing it. To install independently of this directory, copy the entire `skills/lemma` folder there instead.
+
+Mention Lemma naturally, or explicitly select the `lemma` skill in your agent. For a persistent Codex reminder, add this sentence to `~/.codex/AGENTS.md`: “When I mention Lemma or Lema as my mathematical workspace, use the lemma skill and CLI to collaborate with it.” Start a new chat after changing global instructions. The skill carries usage knowledge; the saved Lemma project carries the mathematical context.
 
 ## Local development
 

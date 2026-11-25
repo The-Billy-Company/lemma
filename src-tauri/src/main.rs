@@ -44,6 +44,6 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("Lemma could not start: {error}");
             ExitCode::FAILURE
-        }
+        },
     }
 }

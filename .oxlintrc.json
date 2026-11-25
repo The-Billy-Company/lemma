@@ -1,0 +1,10 @@
+{
+  "rules": {
+    "eslint/no-fallthrough": "error",
+    "eslint/no-prototype-builtins": "error",
+    "eslint/no-var": "error",
+    "eslint/prefer-const": "error",
+    "no-debugger": "error",
+    "no-eval": "error"
+  }
+}
