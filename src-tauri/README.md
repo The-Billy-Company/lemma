@@ -1,67 +1,82 @@
-# Lemma desktop
+# Lemma desktop (`src-tauri/`)
 
-The macOS shell uses Tauri and the system WebKit renderer. The window, CLI, and browser development view share one local service and workspace. The Rust shell does not maintain a second mathematical model.
+`lemma-desktop` is Lemma's native macOS shell, built with Tauri 2 and the system
+WebKit renderer. It does not maintain a second mathematical model — it opens a
+single WebKit window on the local loopback service (`http://127.0.0.1:4317`) and
+owns that service's process lifetime so quitting the app cleanly stops running
+Lean checks and Jupyter kernels.
 
-Global CLI installation also builds and installs `~/Applications/Lemma.app`:
+| Path | Contents |
+| --- | --- |
+| [`src/main.rs`](src/main.rs) | Main WebKit window setup, loopback-only navigation guard, and clean exit handling |
+| [`src/service.rs`](src/service.rs) | `RuntimeConfig` resolution, `/api/health` identity checks, stdin-pipe service ownership, and log rotation |
+| [`tauri.conf.json`](tauri.conf.json) | Bundle metadata (`company.billy.lemma`), macOS 13.0 minimum, and the `project-pdf` print capability |
+| [`build.rs`](build.rs) | Tracks `runtime.json` and `icons/icon.png` for Cargo rebuilds |
+| [`tools/bundle-debug.mjs`](tools/bundle-debug.mjs) | Stages a local unsigned `.native/Lemma.app` debug bundle with macOS `.icns` |
+| [`tools/export-icon.swift`](tools/export-icon.swift) | Exports the 1024×1024 Dock icon (`icons/icon.png`) from [`icons/lemma-master.png`](icons/lemma-master.png) |
+
+## Install & launch
+
+Requires Node 24+, Rust, and macOS developer tools (no global Tauri CLI). One
+install builds both the `lemma` CLI and `~/Applications/Lemma.app` (override
+with `LEMMA_APPLICATIONS_DIR`):
 
 ```sh
 npm install
 npm install --global --foreground-scripts /absolute/path/to/lemma
-```
-
-For a linked checkout, use `npm link --foreground-scripts` after `npm install`. Both commands install the CLI and app together. Node 24 or newer, Rust, the locked Cargo dependencies, and macOS developer tools are required for the initial build. No global Tauri CLI is required. Set `LEMMA_APPLICATIONS_DIR` to choose another application directory.
-
-Open the installed app from Finder, Spotlight, or any terminal directory:
-
-```sh
 lemma desktop
 ```
 
-Normal launches open the installed app without running Cargo. If it is missing, `lemma desktop` installs it first. The installer stages a complete bundle, applies an ad-hoc signature, and replaces the previous Lemma app after staging succeeds. It does not publish or notarize the app.
+Use `npm link --foreground-scripts` for a linked checkout. Normal
+`lemma desktop` launches open the installed app directly without invoking Cargo
+(installing it first if missing). The installer stages a complete ad-hoc signed,
+unnotarized bundle and swaps it in only after staging succeeds.
 
-`Contents/Resources/app` holds the compiled runtime, web assets, package version, and pinned Lean project files. `Contents/Resources/runtime.json` resolves its `workspaceRoot` relative to the bundle and records the existing Node executable plus absolute default data and library directories. Environment overrides take precedence. The app remains installed independently of the npm runtime or checkout; reinstall if its recorded Node executable moves. Service identity follows the selected data directory, allowing the app to reuse a matching `lemma serve` backend from another package location.
+Inside the bundle, `Contents/Resources/app` holds the compiled runtime, web
+assets, and pinned Lean files, while `Contents/Resources/runtime.json` resolves
+`workspaceRoot` relative to the bundle and records the Node path and default
+data directory (environment overrides always win). Reinstall if the recorded
+Node binary moves.
 
-## DMG installer
+## Service ownership & security
 
-Build a standalone macOS disk image from this checkout:
+- **Safe reuse**: Before starting Node, the shell checks `/api/health` for a
+  matching app marker, protocol version (`2`), and selected data directory. An
+  independent `lemma serve` for the same data directory is adopted without
+  ownership and stays running when the app quits; an incompatible process on
+  port `4317` fails startup instead of being killed.
+- **Pipe-bound lifetime**: For a service it spawns, the shell keeps the only
+  stdin pipe writer. Quitting or closing the main window closes that pipe; Node
+  treats EOF as shutdown and cancels active proof work, and the shell kills and
+  reaps the child if it has not exited after 3 seconds. Unexpected shell death
+  closes the OS pipe the same way.
+- **Tight webview surface**: Navigation is locked to `http://127.0.0.1:4317`.
+  The webview has no shell or filesystem permissions — only
+  `core:webview:allow-print` on the main window so `window.print()` opens
+  native WebKit PDF export.
+- **Logs**: Managed service output goes to `<data dir>/.native/desktop.log`
+  (falling back to the checkout's `.native/desktop.log` in direct debug
+  bundles), keeping one rotated `desktop.previous.log` once it passes 1 MiB.
 
-```sh
-LEMMA_DMG_NODE_ROOT=/absolute/path/to/node-distribution node tools/dmg.mjs
-```
+## Local development, icons & DMG
 
-Use an official standalone Node 24+ distribution for the host architecture, with `bin/node` and `LICENSE` at that location. The packager rejects Node builds that depend on Homebrew or other external libraries. Install npm dependencies first. The build requires Rust, macOS developer tools, and a desktop session where Finder can save the installer layout.
+Run `lemma desktop --dev` to build and launch through Cargo (`--jobs 2`). Linked
+checkouts keep `runtime.json` and build outputs under `src-tauri/`; copied
+installs stage them under `~/Library/Application Support/Lemma/desktop/src-tauri`.
+The shell prefers `dist/src/server.js` and falls back to `src/server.ts`
+(rebuild compiled JS with `npm run build`).
 
-The script builds the release shell, reuses the desktop installer to stage the compiled runtime, and embeds Node and its license. Its relative resource paths remain valid after dragging the app into Applications. Project data, logs, Jupyter environments, and Lean libraries stay in the current user's data directory outside the app. Python and Lean still require their separately documented setup.
-
-The compressed, verified image is saved as `.native/releases/Lemma-<version>-macOS-<architecture>.dmg`. It contains the app, an Applications shortcut, and the custom Retina background in `src-tauri/dmg/background.png`. The source prompt is beside the image. Builds are ad-hoc signed and are not notarized. This command stages its own bundle without replacing the app in `~/Applications`.
-
-## Native development
-
-Use `lemma desktop --dev` to build and run the shell through Cargo with two build jobs. Linked checkouts keep `runtime.json` and build products under `src-tauri`. Copied installations stage native sources, runtime configuration, and Cargo build products under the user data directory's `desktop/src-tauri` (`~/Library/Application Support/Lemma/desktop/src-tauri` on macOS), with an absolute path to the installed web assets. The shell prefers `dist/src/server.js` and falls back to `src/server.ts` in a development checkout. Prepare the runtime file before invoking Cargo directly from the repository:
+Build a local unsigned `.native/Lemma.app` debug bundle directly:
 
 ```sh
 lemma desktop --prepare
 cargo build --locked --jobs 2 --manifest-path src-tauri/Cargo.toml
-```
-
-The installed CLI uses compiled JavaScript; the source fallback uses native TypeScript stripping. Rebuild JavaScript with `npm run build` after source changes. Repeat `npm link --foreground-scripts` to refresh the installed app's copied runtime.
-
-## Local app bundle
-
-After building the debug executable:
-
-```sh
 node src-tauri/tools/bundle-debug.mjs
 open .native/Lemma.app
 ```
 
-This creates a local development app bundle. Its executable contains the absolute package and existing Node paths from `runtime.json`, and it loads the service and assets from that package. Moving the checkout or replacing the recorded Node installation requires preparing the runtime configuration, rebuilding, and recreating the bundle. The helper does not sign, notarize, install, or publish the app.
-
-The service serves the compiled frontend from `dist/web` when using the package build, or transpiles the source frontend in source mode. `frontendDist` names the web directory for Tauri configuration; installed copies use its absolute path. The desktop window always loads `http://127.0.0.1:4317`. Custom service ports are for browser development and the CLI. The launcher resolves relative `LEMMA_DATA_DIR` and `LEMMA_LEAN_PROJECT` paths before starting the app, so desktop and independently launched services use the same directories.
-
-## App icon
-
-The original generated artwork lives in `src-tauri/icons/lemma-master.png`. Export the Dock icon from the repository root:
+Refresh the Dock icon after editing [`icons/lemma-master.png`](icons/lemma-master.png)
+(quit and reopen Lemma to see the new icon):
 
 ```sh
 swift src-tauri/tools/export-icon.swift
@@ -69,22 +84,27 @@ cargo build --locked --jobs 2 --manifest-path src-tauri/Cargo.toml
 node src-tauri/tools/bundle-debug.mjs
 ```
 
-The exporter writes a 1024×1024 `src-tauri/icons/icon.png` with transparent padding. Cargo tracks this PNG so artwork changes refresh the embedded icon; the bundle helper also creates the macOS ICNS resource. Quit and reopen Lemma to display the updated Dock icon.
+Build a standalone, ad-hoc signed macOS DMG without replacing
+`~/Applications/Lemma.app` (requires an official standalone Node 24+
+distribution with `bin/node` and `LICENSE`, no Homebrew/external dylibs, and a
+desktop Finder session):
 
-## Service ownership
+```sh
+LEMMA_DMG_NODE_ROOT=/absolute/path/to/node-distribution node tools/dmg.mjs
+```
 
-Before starting a service, the shell checks its bounded `/api/health` response. It reuses a service only when its application marker, protocol, and selected data directory match. An incompatible process on port 4317 causes startup to fail rather than being stopped or replaced.
-
-For an owned service, the shell retains its only stdin pipe writer. Normal Quit or closing the main window returns from the Tauri event loop, closes that pipe, and reaps the child. The Node service treats EOF as shutdown and cancels owned proof work. If the child does not finish within three seconds, the shell kills and reaps it. Unexpected native process death also closes the operating system pipe. A service started independently with `lemma serve` is adopted without ownership and remains running when the desktop app quits.
-
-The main webview can open the system print dialog for project PDF export through Tauri's `core:webview:allow-print` capability. This permission is scoped to the main window at `http://127.0.0.1:4317`; the webview has no shell or filesystem permissions. On macOS, Tauri routes `window.print()` to the native WebKit print operation. Navigation stays on the loopback service. When started through the launcher, desktop service output goes to `.native/desktop.log` inside the selected data directory. Direct development bundles retain the checkout's `.native/desktop.log` fallback. One previous log is retained when it grows past 1 MiB.
+This writes `.native/releases/Lemma-<version>-macOS-<architecture>.dmg` with an
+Applications shortcut and the Retina background in
+[`dmg/background-v2.png`](dmg/background-v2.png).
 
 ## Checks
 
 ```sh
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo test --locked --jobs 2 --manifest-path src-tauri/Cargo.toml
-cargo clippy --locked --jobs 2 --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+cargo clippy --locked --jobs 2 --all-targets \
+  --manifest-path src-tauri/Cargo.toml -- -D warnings
 ```
 
-Native tests cover compiled/source service selection, service identity, configuration validation, and graceful child completion after closing the lifetime pipe. The TypeScript integration tests cover actual desktop-service EOF shutdown and proof cancellation.
+Rust tests cover bundle/embedded `RuntimeConfig` loading, compiled vs. source
+entrypoint selection, `/api/health` matching, and graceful EOF shutdown.

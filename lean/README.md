@@ -1,10 +1,24 @@
-# Lemma's Lean environment
+# Lean in Lemma
 
-This Lake project supplies the compiler and libraries used by the native app and CLI. The notebook starts blank. Source files in `Checks/` test the environment and are not inserted into the notebook.
+This Lake workspace pins **Lean 4.36.0** together with Mathlib and CSLib for
+both the desktop app and the `lemma` CLI. Lemma keeps prose and formal proofs
+separate: notebooks start blank, and exported Lean blocks are checked by a
+direct Lean 4.36.0 subprocess rather than downloading dependencies mid-check or
+pretending prose is proof.
+
+| Path | Contents |
+| --- | --- |
+| [`lean-toolchain`](lean-toolchain) | Pins `leanprover/lean4:v4.36.0` |
+| [`lakefile.toml`](lakefile.toml) | Declares the `Lemma` library (`autoImplicit = false`, `warningAsError = true`) and direct `mathlib` / `cslib` pins |
+| [`lake-manifest.json`](lake-manifest.json) | Locked revisions for every transitive dependency |
+| [`Lemma.lean`](Lemma.lean) | Initially empty umbrella module for reusable project theories |
+| [`Checks/Environment.lean`](Checks/Environment.lean) | Environment smoke tests (`Mathlib`, `Cslib`, `ring`, `Cslib.ωSequence.head_cons`); never inserted into notebooks |
 
 ## Setup
 
-After installing the Lemma CLI, use Node 24 or newer and an existing Lean **4.36.0** installation with its matching Lake executable. The setup helper recognizes an existing mise installation; for another installation, select its executables:
+Requires Node 24+ and an existing Lean 4.36.0 installation with its matching
+Lake binary. `lemma setup-lean` detects a pinned `mise` toolchain
+automatically; for another installation, point to its executables first:
 
 ```sh
 export LEMMA_LEAN=/absolute/path/to/lean-4.36.0/bin/lean
@@ -12,37 +26,61 @@ export LEMMA_LAKE=/absolute/path/to/lean-4.36.0/bin/lake
 lemma setup-lean
 ```
 
-Run this from any directory. If the pinned mise toolchain is already installed, omit the two exports. The helper resolves the pinned dependencies, restores the official compiled Mathlib cache, builds CSLib elaboration artifacts, and checks `import Mathlib`, `import Cslib`, a real-number identity with `ring`, and CSLib's infinite-sequence theorem. It uses two workers and bounds each setup stage. Interrupting it terminates its owned process group. Repeating setup reuses completed work. The helper does not install Lean or Lake globally.
+Setup resolves pinned dependencies, restores the official compiled Mathlib
+cache, builds CSLib elaboration artifacts, and checks
+[`Checks/Environment.lean`](Checks/Environment.lean) with two workers and
+bounded stage deadlines. Interrupting it stops its owned process group, and
+re-running reuses completed work. It never installs Lean or Lake globally.
 
-For copied installations, setup seeds a writable project in the `lean` subdirectory of Lemma's user data directory (`~/Library/Application Support/Lemma/lean` on macOS). Dependency checkouts, build products, and caches remain under that project's `.lake/` and `.cache/`, outside the installed package. A development checkout with an existing `lean/.lake/` reuses that project. Set `LEMMA_LEAN_PROJECT` to choose another project directory; setup preserves existing files there. The app never downloads dependencies while checking a notebook. From another terminal, use `lemma doctor` to inspect the live service's compiler, project path, and library readiness.
+- **Project location**: Copied installs seed a writable Lake project under
+  `~/Library/Application Support/Lemma/lean` on macOS (caches and `.lake/` stay
+  outside the package). A development checkout with an existing `lean/.lake/`
+  reuses itself. Set `LEMMA_LEAN_PROJECT` to choose another directory; existing
+  files there are preserved.
+- **Health check**: Run `lemma doctor` from any terminal to inspect the live
+  service's compiler version, project path, and library readiness.
 
-## Use libraries in a notebook
+## Using libraries & reusable modules
 
-Agents can author an ordinary Lean file, then add and check it in the shared notebook:
+Author a normal `.lean` file with its own imports, then add and check it in the
+shared notebook:
 
 ```sh
 lemma compile /absolute/path/to/Claim.lean --title 'A claim'
 ```
 
-Put the required imports in that file. `Mathlib` is the mathematical library; the computer-science library's actual module name is **`Cslib`**, including its capitalization. Narrow imports such as `Mathlib.Data.Real.Basic` and `Cslib.Foundations.Data.OmegaSequence.Init` reduce checking cost. The app preserves authored Lean and compiles it only after an explicit check. This local compiler executes trusted authored code; it is not a sandbox for hostile Lean or imported metaprograms.
+- **Library names**: Use `Mathlib` and **`Cslib`** (note capitalization). Narrow
+  imports like `Mathlib.Data.Real.Basic` and
+  `Cslib.Foundations.Data.OmegaSequence.Init` check much faster than umbrella
+  imports.
+- **Reusable modules**: Create `Lemma/MyTheory.lean` in the active Lean project,
+  build it with `"$LEMMA_LAKE" build Lemma.MyTheory`, and import it with
+  `import Lemma.MyTheory` in any file or block. Re-export shared modules from
+  [`Lemma.lean`](Lemma.lean) if you want an umbrella entry point.
+- **Scope**: Authored Lean is preserved verbatim and compiled only on explicit
+  checks. The automatic formula converter stays intentionally smaller than Lean;
+  a verified result covers only the exported declarations, not unconverted prose.
 
-The automatic formula converter remains deliberately smaller than Lean. Unsupported notation and prose stay unformalized. A verified result applies to the exported declarations; it does not formalize unconverted notebook text.
+## Pins & checker boundaries
 
-## Reusable project modules
+Direct library pins:
 
-The `Lemma` library is declared in `lakefile.toml`. Agents can create `Lemma/MyTheory.lean` inside the active project and build it with the matching Lake executable from that project directory:
+- [Mathlib v4.36.0](https://github.com/leanprover-community/mathlib4/tree/fc4f59e577feb1a4956671bc04ac18aaaf8cd842)
+- [CSLib 22b39634](https://github.com/leanprover/cslib/tree/22b39634cb3dc80d829683ad1f65c5680b722309)
+  (whose [package file](https://github.com/leanprover/cslib/blob/22b39634cb3dc80d829683ad1f65c5680b722309/lakefile.toml)
+  requires Mathlib v4.36.0)
 
-```sh
-"$LEMMA_LAKE" build Lemma.MyTheory
-```
+Before checking, Lemma validates the compiler version and asks Lake for module
+paths, then runs a single-threaded Lean subprocess with bounded diagnostics,
+cancellation, and temp-file cleanup.
 
-Import the resulting module with `import Lemma.MyTheory` in another file or notebook block. Add imports to the initially empty `Lemma.lean` entry point when a project wants an umbrella module. No project mathematics is assumed by this environment.
-
-## Pins and verification
-
-`lean-toolchain` pins Lean 4.36.0. `lake-manifest.json` records every resolved dependency revision. The direct library pins are:
-
-- [Mathlib v4.36.0](https://github.com/leanprover-community/mathlib4/tree/fc4f59e577feb1a4956671bc04ac18aaaf8cd842).
-- [CSLib 22b39634](https://github.com/leanprover/cslib/tree/22b39634cb3dc80d829683ad1f65c5680b722309), whose [own package file](https://github.com/leanprover/cslib/blob/22b39634cb3dc80d829683ad1f65c5680b722309/lakefile.toml) requires Mathlib v4.36.0.
-
-The checker validates the actual compiler version and obtains module paths through Lake. It then owns a direct Lean subprocess, with one thread, bounded diagnostics, cancellation, and temporary-file cleanup. Generated and narrow-import checks have a 30-second deadline and a 2 GiB Lean memory threshold. Explicit umbrella imports of `Mathlib` or `Cslib` receive five minutes and 8 GiB because loading every module requires more time and memory. Lean [samples resident memory at runtime checkpoints](https://github.com/leanprover/lean4/blob/v4.36.0/src/runtime/memory.cpp#L139); imported pages count, and imports can overshoot before the next checkpoint. These thresholds are not operating-system memory limits. Dependency setup has separate stage deadlines. Explicit proof-hole and axiom declarations are rejected as an application policy; a successful result means Lean accepted the exported declarations, not that imported or metaprogram-generated axioms were independently audited. Third-party source and licenses remain in the ignored dependency checkouts.
+- **Time & memory budgets**: Narrow and generated checks get 30 seconds and a
+  2 GiB Lean memory threshold; umbrella `import Mathlib` or `import Cslib`
+  checks get 5 minutes and 8 GiB. Because Lean
+  [samples resident memory at runtime checkpoints](https://github.com/leanprover/lean4/blob/v4.36.0/src/runtime/memory.cpp#L139),
+  imports can briefly overshoot before the next checkpoint — these are runtime
+  thresholds, not OS hard limits.
+- **Trust boundary**: This local checker runs trusted authored code and is not a
+  sandbox for hostile Lean or metaprograms. Explicit proof holes and axiom
+  declarations are rejected by application policy, while imported or
+  metaprogram-generated axioms are not independently audited.
